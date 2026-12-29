@@ -39,7 +39,31 @@ contextBridge.exposeInMainWorld('weikavNative', {
   setInputStatsEnabled(enabled) {
     ipcRenderer.send('input-stats:enabled', !!enabled);
   },
-  /** 主进程批量上报的按键次数增量 */
+  /** 输入统计：获取主进程权威快照与配置 */
+  getInputStats() {
+    return ipcRenderer.invoke('input-stats:get');
+  },
+  /** 输入统计：更新配置（enabled / ignoreKeyRepeat） */
+  setInputStatsConfig(payload) {
+    return ipcRenderer.invoke('input-stats:set-config', payload && typeof payload === 'object' ? payload : {});
+  },
+  /** 输入统计：清空主进程统计数据 */
+  resetInputStats() {
+    return ipcRenderer.invoke('input-stats:reset');
+  },
+  /** 输入统计：将旧版 localStorage 统计无损合并到主进程存储 */
+  mergeLegacyInputStats(raw) {
+    return ipcRenderer.invoke('input-stats:merge-legacy', raw);
+  },
+  /** 主进程推送的输入统计权威快照 */
+  onInputSync(cb) {
+    const handler = (_e, payload) => {
+      try { cb(payload); } catch (err) { console.error(err); }
+    };
+    ipcRenderer.on('native:input-sync', handler);
+    return () => ipcRenderer.removeListener('native:input-sync', handler);
+  },
+  /** 主进程批量上报的按键次数增量（兼容旧通道） */
   onInputCount(cb) {
     const handler = (_e, payload) => {
       try { cb(payload); } catch (err) { console.error(err); }
@@ -54,5 +78,13 @@ contextBridge.exposeInMainWorld('weikavNative', {
     };
     ipcRenderer.on('native:input-status', handler);
     return () => ipcRenderer.removeListener('native:input-status', handler);
+  },
+  /** 开机自启：读取状态（同步校验系统登录项） */
+  getAutoStart() {
+    return ipcRenderer.invoke('native:autostart-get');
+  },
+  /** 开机自启：写入设置（普通用户权限 HKCU\...\Run） */
+  setAutoStart(payload) {
+    return ipcRenderer.invoke('native:autostart-set', payload && typeof payload === 'object' ? payload : {});
   },
 });

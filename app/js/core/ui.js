@@ -104,6 +104,8 @@ export const ICONS = {
   macro: s('<rect x="3" y="4.5" width="18" height="15" rx="3.6"/><path d="M10 8.6v6.8l5.4-3.4z" fill="currentColor" stroke="none"/>'),
   layers: s('<path d="m12 3 9 5-9 5-9-5 9-5Z"/><path d="m3 12 9 5 9-5"/><path d="m3 16 9 5 9-5"/>'),
   edit: s('<path d="M4 20h4L18.5 9.5a2.1 2.1 0 0 0-3-3L5 17v3Z"/><path d="m13.5 6.5 4 4"/>'),
+  heart: s('<path d="M12 20.4s-7.5-4.7-9.4-8.8C1.2 8.6 3.1 5 6.6 5c2 0 3.4 1 4.4 2.4h2C14 6 15.4 5 17.4 5c3.5 0 5.4 3.6 4 6.6-1.9 4.1-9.4 8.8-9.4 8.8Z"/>'),
+  heartFilled: '<svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor" stroke="none"><path d="M12 21.1c-.3 0-.6-.1-.9-.3C9.6 19.8 3.2 15.5 1.7 11.9.1 8.3 2.4 4.2 6.5 4.2c2.1 0 3.9 1.1 5 2.7h1c1.1-1.6 2.9-2.7 5-2.7 4.1 0 6.4 4.1 4.8 7.7-1.5 3.6-7.9 7.9-9.4 8.9-.3.2-.6.3-.9.3Z"/></svg>',
 };
 
 /* ---------- Toast ---------- */

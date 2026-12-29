@@ -55,7 +55,7 @@ export const COLORWAYS = {
   },
   {
    "id": "nut75-05",
-   "name": "玄墨",
+   "name": "阳极玄墨",
    "image": "assets/keyboards/colors/nut75/nut75-05.png"
   },
   {

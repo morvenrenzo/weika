@@ -1,11 +1,8 @@
 // 灯效页：读取 / 写入设备灯效
 import { EFFECTS } from '../data/effects.js';
 import { ICONS, esc, hexToRgb, rgbToHex, toast } from '../core/ui.js';
+import { renderColorPickerHtml, mountColorPicker } from '../core/color-wheel.js';
 
-const SWATCHES = [
-  ['#ffffff', '纯白'], ['#ffd9a0', '暖白'], ['#7dd3fc', '冰蓝'], ['#8b5cf6', '星紫'],
-  ['#22d3ee', '青色'], ['#34d399', '森绿'], ['#f59e0b', '琥珀'], ['#fb7185', '桃粉'],
-];
 const EFFECT_MODE_TYPES = ['爱心呼吸', '背景呼吸', '同时呼吸', '常亮模式'];
 
 const GROUPS = [
@@ -71,25 +68,54 @@ export const LightingView = {
       </div>`;
   },
 
-  _cardHtml(e, fx) {
+  _cardHtml(e, fx, favSet) {
     const on = e.value === fx.mode;
+    const fav = favSet ? favSet.has(e.value) : false;
     const hue = (e.value * 47 + 18) % 360;
     const rainbow = !e.colorable;
-    const cls = ['fx-card', on ? 'selected' : '', rainbow ? 'is-rainbow' : 'is-solid', e.speedable ? 'is-anim' : ''].filter(Boolean).join(' ');
-    return `<button class="${cls}" data-fx="${e.value}" style="--hue:${hue}" title="${esc(e.name)} · 灯效 #${e.value}" aria-pressed="${on}">
+    const cls = ['fx-card', on ? 'selected' : '', fav ? 'is-fav' : '', rainbow ? 'is-rainbow' : 'is-solid', e.speedable ? 'is-anim' : ''].filter(Boolean).join(' ');
+    return `<div class="${cls}" role="button" tabindex="0" data-fx="${e.value}" style="--hue:${hue}" title="${esc(e.name)} · 灯效 #${e.value}（点爱心或右键可收藏）" aria-pressed="${on}">
         <span class="fx-beam"><i></i></span>
+        <button type="button" class="fx-fav ${fav ? 'on' : ''}" data-fav="${e.value}" aria-pressed="${fav}" aria-label="${fav ? `取消收藏 ${esc(e.name)}` : `收藏 ${esc(e.name)}`}" title="${fav ? '取消收藏' : '收藏灯效'}">${fav ? ICONS.heartFilled : ICONS.heart}</button>
         <span class="fx-foot"><span class="fx-name">${esc(e.name)}</span><span class="fx-val">${e.value}</span></span>
         <span class="fx-badge">${ICONS.check}</span>
-      </button>`;
+      </div>`;
   },
 
   _offCardHtml(fx) {
     const on = fx.mode === LIGHT_OFF;
-    return `<button class="fx-card fx-off-card ${on ? 'selected' : ''}" data-fx="${LIGHT_OFF}" title="关闭键盘所有灯光 · 灯效 #0" aria-pressed="${on}">
+    return `<div class="fx-card fx-off-card ${on ? 'selected' : ''}" role="button" tabindex="0" data-fx="${LIGHT_OFF}" title="关闭键盘所有灯光 · 灯效 #0" aria-pressed="${on}">
         <span class="fx-beam fx-off-beam">${POWER_SVG}</span>
         <span class="fx-foot"><span class="fx-name">关闭灯光</span><span class="fx-val">OFF</span></span>
         <span class="fx-badge">${ICONS.check}</span>
-      </button>`;
+      </div>`;
+  },
+
+  _groupsHtml(ctx) {
+    const fx = ctx.state.effect;
+    const favIds = Array.isArray(ctx.settings.favoriteEffects) ? ctx.settings.favoriteEffects : [];
+    const favSet = new Set(favIds);
+    const favList = favIds.map((id) => fxOf(id)).filter(Boolean);
+    const favBlock = favList.length ? `
+      <div class="fx-group fx-group-fav">
+        <div class="fx-group-head">
+          <h4>${ICONS.heartFilled}<span>我的收藏</span></h4>
+          <span>常用灯效置顶 · 点击爱心或右键管理</span>
+          <i class="fg-line"></i>
+          <span class="fg-count">${favList.length}</span>
+        </div>
+        <div class="fx-grid">${favList.map((e) => this._cardHtml(e, fx, favSet)).join('')}</div>
+      </div>` : '';
+
+    return favBlock + GROUPS.map((g) => {
+      const list = EFFECTS.filter((e) => groupOf(e) === g.id);
+      if (!list.length) return '';
+      return `
+      <div class="fx-group">
+        <div class="fx-group-head"><h4>${g.title}</h4><span>${g.desc}</span><i class="fg-line"></i><span class="fg-count">${list.length + (g.id === 'base' ? 1 : 0)}</span></div>
+        <div class="fx-grid">${g.id === 'base' ? this._offCardHtml(fx) : ''}${list.map((e) => this._cardHtml(e, fx, favSet)).join('')}</div>
+      </div>`;
+    }).join('');
   },
 
   _previewHtml(fx) {
@@ -123,7 +149,6 @@ export const LightingView = {
     const dev = ctx.state.device;
     const fx = ctx.state.effect;
     const cur = fxOf(fx.mode);
-    const colorHex = rgbToHex(fx.red, fx.green, fx.blue);
     const secHex = rgbToHex(fx.secondaryRed ?? 0, fx.secondaryGreen ?? 0, fx.secondaryBlue ?? 0);
     const lc = dev.profile.lighting || {};
     const bMin = lc.minBrightness || 1;
@@ -137,21 +162,13 @@ export const LightingView = {
           <div class="panel-head">
             <h3>${ICONS.palette}<span>灯效列表</span></h3>
             <div class="fx-head-right">
-              <span class="muted">共 <strong>${EFFECTS.length + 1}</strong> 项 · 当前 <strong class="accent-text" data-live="fx-cur">${esc(fxLabel(fx.mode))}</strong></span>
+              <span class="muted">共 <strong>${EFFECTS.length + 1}</strong> 项 · 当前 <strong class="accent-text" data-live="fx-cur">${esc(fxLabel(fx.mode))}</strong> · 点爱心或右键收藏</span>
               <button class="light-switch ${fx.mode === LIGHT_OFF ? '' : 'on'}" data-action="light-toggle" role="switch" aria-checked="${fx.mode !== LIGHT_OFF}" title="灯光开关">
                 <i></i><span data-live="light-switch-label">${fx.mode === LIGHT_OFF ? '灯光已关' : '灯光已开'}</span>
               </button>
             </div>
           </div>
-          ${GROUPS.map((g) => {
-            const list = EFFECTS.filter((e) => groupOf(e) === g.id);
-            if (!list.length) return '';
-            return `
-            <div class="fx-group">
-              <div class="fx-group-head"><h4>${g.title}</h4><span>${g.desc}</span><i class="fg-line"></i><span class="fg-count">${list.length + (g.id === 'base' ? 1 : 0)}</span></div>
-              <div class="fx-grid">${g.id === 'base' ? this._offCardHtml(fx) : ''}${list.map((e) => this._cardHtml(e, fx)).join('')}</div>
-            </div>`;
-          }).join('')}
+          <div class="fx-groups" data-live="fx-groups">${this._groupsHtml(ctx)}</div>
         </section>
 
         <aside class="panel ctrl-panel">
@@ -173,17 +190,10 @@ export const LightingView = {
 
           <div class="ctrl-block" data-when="color" ${cur?.colorable ? '' : 'hidden'}>
             <div class="ctrl-row">
-              <label for="fx-color">颜色</label>
+              <label>颜色设置</label>
               <span class="rgb-text" data-live="rgb-text">rgb(${fx.red}, ${fx.green}, ${fx.blue})</span>
             </div>
-            <div class="color-line">
-              <input type="color" id="fx-color" value="${colorHex}" data-ctrl="color" aria-label="灯效颜色"/>
-              <code data-live="color-hex">${colorHex.toUpperCase()}</code>
-              <span class="muted color-note">点击色块或下方预设</span>
-            </div>
-            <div class="swatches">
-              ${SWATCHES.map(([hex, name]) => `<button class="swatch ${hex.toLowerCase() === colorHex.toLowerCase() ? 'on' : ''}" style="--sw:${hex}" data-swatch="${hex}" title="${name}" aria-label="${name}"></button>`).join('')}
-            </div>
+            <div data-color-picker-host>${renderColorPickerHtml({ r: fx.red, g: fx.green, b: fx.blue })}</div>
           </div>
 
           <div class="ctrl-block">
@@ -229,12 +239,6 @@ export const LightingView = {
               ${EFFECT_MODE_TYPES.map((n, i) => `<button class="choice ${fx.effectModeType === i ? 'on' : ''}" data-effect-type="${i}">${n}</button>`).join('')}
             </div>
           </div>
-
-          <div class="ctrl-actions">
-            <button class="btn ghost" data-action="reload">${ICONS.reset}<span>重新读取</span></button>
-            <button class="btn primary" data-action="apply">${ICONS.check}<span>写入设备</span></button>
-          </div>
-          <p class="hint sm">${ICONS.info}<span>调整后会自动写入设备；也可以点「写入设备」立即生效。</span></p>
         </aside>
       </div>`;
   },
@@ -245,9 +249,28 @@ export const LightingView = {
     let applyTimer = null;
     let applying = false;
     let pendingAgain = false;
+    let colorPicker = null;
     let lastOnMode = state.effect && state.effect.mode > 0 ? state.effect.mode : (state.lastLightMode || 1);
 
     const body = () => root.querySelector('#lighting-body');
+
+    const mountColorWheel = () => {
+      colorPicker?.dispose();
+      colorPicker = null;
+      const host = root.querySelector('[data-color-picker-host]');
+      if (!host || !state.effect) return;
+      colorPicker = mountColorPicker(host, {
+        r: state.effect.red,
+        g: state.effect.green,
+        b: state.effect.blue,
+        wheelSize: 172,
+        onChange: ({ r, g, b }, { immediate } = {}) => {
+          Object.assign(state.effect, { red: r, green: g, blue: b });
+          refreshCtrlStateLightText();
+          scheduleApply(immediate ? 80 : 180);
+        },
+      });
+    };
 
     const load = async () => {
       try {
@@ -257,6 +280,7 @@ export const LightingView = {
         b.classList.remove('hidden');
         root.querySelector('.loading-panel')?.remove();
         bindBody();
+        mountColorWheel();
         refreshCtrlState();
       } catch (err) {
         const panel = root.querySelector('.loading-panel');
@@ -308,18 +332,14 @@ export const LightingView = {
         lightSwitch.classList.toggle('on', !off);
         lightSwitch.setAttribute('aria-checked', String(!off));
       }
-      setText('color-hex', hex.toUpperCase());
       setText('rgb-text', `rgb(${fx.red}, ${fx.green}, ${fx.blue})`);
       setText('sec-hex', secHex.toUpperCase());
       setText('brightness-val', fx.brightness);
       setText('speed-val', fx.speed);
 
-      const colorInput = root.querySelector('[data-ctrl="color"]');
-      if (colorInput && document.activeElement !== colorInput) colorInput.value = hex;
+      colorPicker?.setRgb(fx.red, fx.green, fx.blue);
       const secInput = root.querySelector('[data-ctrl="secondary"]');
       if (secInput && document.activeElement !== secInput) secInput.value = secHex;
-
-      root.querySelectorAll('.swatch').forEach((s) => s.classList.toggle('on', s.dataset.swatch.toLowerCase() === hex.toLowerCase()));
 
       const br = root.querySelector('#brightness');
       if (br) {
@@ -386,9 +406,97 @@ export const LightingView = {
       scheduleApply(60);
     };
 
+    const refreshGroups = () => {
+      const box = root.querySelector('[data-live="fx-groups"]');
+      if (box && state.effect) box.innerHTML = this._groupsHtml(ctx);
+    };
+
+    const toggleFavorite = (mode) => {
+      const meta = fxOf(mode);
+      if (!meta) return;
+      const added = app.toggleFavoriteEffect(mode);
+      refreshGroups();
+      toast(added ? 'ok' : 'info', added ? `已收藏灯效「${meta.name}」` : `已取消收藏「${meta.name}」`);
+    };
+
+    // 右键菜单（挂载至 body 避免受祖先 backdrop-filter 影响 fixed 定位）
+    const ctxMenu = document.createElement('div');
+    ctxMenu.className = 'fx-ctx-menu';
+    ctxMenu.setAttribute('role', 'menu');
+    ctxMenu.setAttribute('aria-hidden', 'true');
+    document.body.appendChild(ctxMenu);
+
+    const hideCtxMenu = () => {
+      ctxMenu.classList.remove('open');
+      ctxMenu.setAttribute('aria-hidden', 'true');
+    };
+
+    const openCtxMenu = (x, y, mode) => {
+      const meta = fxOf(mode);
+      if (!meta) return;
+      const fav = app.isFavoriteEffect(mode);
+      ctxMenu.innerHTML = `
+        <div class="fx-ctx-title">${esc(meta.name)} <small>#${meta.value}</small></div>
+        <button type="button" class="fx-ctx-item ${fav ? 'is-unfav' : ''}" role="menuitem" data-ctx-fav="${meta.value}">
+          ${fav ? ICONS.heartFilled : ICONS.heart}
+          <span>${fav ? '取消收藏' : '收藏灯效'}</span>
+        </button>`;
+      ctxMenu.style.left = `${x}px`;
+      ctxMenu.style.top = `${y}px`;
+      ctxMenu.classList.add('open');
+      ctxMenu.setAttribute('aria-hidden', 'false');
+      // 视口防溢出修正
+      const rect = ctxMenu.getBoundingClientRect();
+      const pad = 10;
+      const left = Math.max(pad, Math.min(x, window.innerWidth - rect.width - pad));
+      const top = Math.max(pad, Math.min(y, window.innerHeight - rect.height - pad));
+      ctxMenu.style.left = `${left}px`;
+      ctxMenu.style.top = `${top}px`;
+    };
+
+    const onCtxMenuClick = (e) => {
+      const btn = e.target.closest('[data-ctx-fav]');
+      if (!btn) return;
+      e.stopPropagation();
+      const mode = +btn.dataset.ctxFav;
+      hideCtxMenu();
+      toggleFavorite(mode);
+    };
+    const onGlobalPointerDown = (e) => {
+      if (!ctxMenu.classList.contains('open')) return;
+      if (!ctxMenu.contains(e.target)) hideCtxMenu();
+    };
+    const onGlobalKeyDown = (e) => {
+      if (e.key === 'Escape' && ctxMenu.classList.contains('open')) hideCtxMenu();
+    };
+    const viewScroller = document.getElementById('view');
+    ctxMenu.addEventListener('click', onCtxMenuClick);
+    document.addEventListener('pointerdown', onGlobalPointerDown);
+    document.addEventListener('keydown', onGlobalKeyDown);
+    window.addEventListener('resize', hideCtxMenu);
+    window.addEventListener('blur', hideCtxMenu);
+    viewScroller?.addEventListener('scroll', hideCtxMenu, { passive: true });
+    ctx.onDispose(() => {
+      ctxMenu.removeEventListener('click', onCtxMenuClick);
+      document.removeEventListener('pointerdown', onGlobalPointerDown);
+      document.removeEventListener('keydown', onGlobalKeyDown);
+      window.removeEventListener('resize', hideCtxMenu);
+      window.removeEventListener('blur', hideCtxMenu);
+      viewScroller?.removeEventListener('scroll', hideCtxMenu);
+      ctxMenu.remove();
+    });
+
     const onBodyClick = (e) => {
+      const favBtn = e.target.closest('[data-fav]');
+      if (favBtn) {
+        e.stopPropagation();
+        hideCtxMenu();
+        toggleFavorite(+favBtn.dataset.fav);
+        return;
+      }
       const card = e.target.closest('[data-fx]');
       if (card) {
+        hideCtxMenu();
         setLightMode(+card.dataset.fx);
         return;
       }
@@ -422,6 +530,30 @@ export const LightingView = {
       if (act === 'retry') load();
     };
 
+    const onBodyContextMenu = (e) => {
+      const card = e.target.closest('.fx-card[data-fx]');
+      if (!card) {
+        hideCtxMenu();
+        return;
+      }
+      const mode = +card.dataset.fx;
+      if (mode === LIGHT_OFF) {
+        hideCtxMenu();
+        return;
+      }
+      e.preventDefault();
+      openCtxMenu(e.clientX, e.clientY, mode);
+    };
+
+    const onBodyKeyDown = (e) => {
+      if (e.key !== 'Enter' && e.key !== ' ') return;
+      if (e.target.closest('[data-fav]')) return;
+      const card = e.target.closest('.fx-card[data-fx]');
+      if (!card) return;
+      e.preventDefault();
+      setLightMode(+card.dataset.fx);
+    };
+
     const onBodyInput = (e) => {
       const el = e.target;
       const ctrl = el.dataset.ctrl;
@@ -453,12 +585,8 @@ export const LightingView = {
 
     const refreshCtrlStateLightText = () => {
       const fx = state.effect;
-      const hex = rgbToHex(fx.red, fx.green, fx.blue);
-      const a = root.querySelector('[data-live="color-hex"]');
-      if (a) a.textContent = hex.toUpperCase();
       const b = root.querySelector('[data-live="rgb-text"]');
       if (b) b.textContent = `rgb(${fx.red}, ${fx.green}, ${fx.blue})`;
-      root.querySelectorAll('.swatch').forEach((s) => s.classList.toggle('on', s.dataset.swatch.toLowerCase() === hex.toLowerCase()));
       // 预览区跟随颜色变化
       const preview = root.querySelector('[data-live="fx-preview"]');
       const orb = preview?.querySelector('.cp-orb');
@@ -481,10 +609,16 @@ export const LightingView = {
       bound = true;
       const b = body();
       b.addEventListener('click', onBodyClick);
+      b.addEventListener('contextmenu', onBodyContextMenu);
+      b.addEventListener('keydown', onBodyKeyDown);
       b.addEventListener('input', onBodyInput);
       b.addEventListener('change', onChange);
       ctx.onDispose(() => {
+        colorPicker?.dispose();
+        colorPicker = null;
         b.removeEventListener('click', onBodyClick);
+        b.removeEventListener('contextmenu', onBodyContextMenu);
+        b.removeEventListener('keydown', onBodyKeyDown);
         b.removeEventListener('input', onBodyInput);
         b.removeEventListener('change', onChange);
         clearTimeout(applyTimer);
@@ -498,8 +632,12 @@ export const LightingView = {
     root.addEventListener('click', onRootClick);
     ctx.onDispose(() => root.removeEventListener('click', onRootClick));
 
-    if (state.effect) bindBody();
-    else load();
+    if (state.effect) {
+      bindBody();
+      mountColorWheel();
+    } else {
+      load();
+    }
 
     // 托盘菜单 / 其他入口改了灯光开关时，同步刷新界面
     ctx.onDispose(ctx.bus.on('effect', () => {

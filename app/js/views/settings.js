@@ -35,9 +35,35 @@ export const SettingsView = {
     const { state, settings, app } = ctx;
     const dev = state.device;
     const pid = dev ? dev.profile.pid : null;
+    const isDesktop = !!app.inputStats?.isDesktop;
+    const autoStart = state.autoStart || { supported: false, enabled: false, startMinimized: true };
 
     return `
       <div class="settings">
+        ${isDesktop ? `
+        <section class="panel set-panel">
+          <div class="panel-head">
+            <h3>${ICONS.bolt}<span>系统与启动</span></h3>
+            <span class="muted">开机后台常驻 · 无管理员弹窗</span>
+          </div>
+
+          <div class="set-row">
+            <div class="set-label">
+              <strong>开机自动启动</strong>
+              <span>以标准普通用户权限写入 Windows 当前用户启动项（<code>HKCU\\...\\Run</code>），无 UAC 弹窗，也可在任务管理器「启动应用」中管理。</span>
+            </div>
+            <button class="switch ${autoStart.enabled ? 'on' : ''}" data-toggle="autoStart" role="switch" aria-checked="${autoStart.enabled}" aria-label="开机自动启动"><i></i></button>
+          </div>
+
+          <div class="set-row ${autoStart.enabled ? '' : 'is-dim'}">
+            <div class="set-label">
+              <strong>开机自启时隐藏到系统托盘</strong>
+              <span>开机时不弹出主窗口，直接在托盘静默连接键盘、显示电量并立即开始输入统计。</span>
+            </div>
+            <button class="switch ${autoStart.startMinimized ? 'on' : ''}" data-toggle="startMinimized" role="switch" aria-checked="${autoStart.startMinimized}" aria-label="开机自启时隐藏到系统托盘"><i></i></button>
+          </div>
+        </section>` : ''}
+
         <section class="panel set-panel">
           <div class="panel-head">
             <h3>${ICONS.battery}<span>电量刷新策略</span></h3>
@@ -96,9 +122,17 @@ export const SettingsView = {
           <div class="set-row">
             <div class="set-label">
               <strong>开启输入统计</strong>
-              <span>桌面版在系统级统计键盘按键次数，用于概览页的今日 / 昨天 / 本周 / 本月 / 总输入；浏览器版只统计当前页面内按键。关闭后立即停止计数，已有记录保留。</span>
+              <span>桌面版在主进程系统级统计键盘按键次数（原子落盘 + 休眠唤醒自动恢复），用于概览页的今日 / 昨天 / 本周 / 本月 / 总输入；管理员权限窗口受 Windows 安全隔离限制不计数。关闭后立即停止计数，已有记录保留。</span>
             </div>
             <button class="switch ${settings.inputStatsEnabled !== false ? 'on' : ''}" data-toggle="inputStatsEnabled" role="switch" aria-checked="${settings.inputStatsEnabled !== false}" aria-label="开启输入统计"><i></i></button>
+          </div>
+
+          <div class="set-row">
+            <div class="set-label">
+              <strong>忽略长按连发（推荐）</strong>
+              <span>按住同一个键不放（如长按 Backspace 或游戏中按住方向键）时，只按 1 次真实按键计入，避免 Windows 自动连发导致虚增几十次计数。</span>
+            </div>
+            <button class="switch ${settings.inputIgnoreKeyRepeat !== false ? 'on' : ''}" data-toggle="inputIgnoreKeyRepeat" role="switch" aria-checked="${settings.inputIgnoreKeyRepeat !== false}" aria-label="忽略长按连发"><i></i></button>
           </div>
 
           <div class="set-row">
@@ -217,7 +251,7 @@ export const SettingsView = {
         </section>
 
         <section class="panel set-panel about">
-          <div class="panel-head"><h3>${ICONS.info}<span>关于</span></h3><span class="muted">v1.3.8 · 本地运行</span></div>
+          <div class="panel-head"><h3>${ICONS.info}<span>关于</span></h3><span class="muted">v1.3.13 · 本地运行</span></div>
           <div class="about-grid">
             <div><span class="k">运行方式</span><span class="v">本地静态页面 + 本机 Node 静态服务，浏览器 WebHID 直接与键盘通信；桌面版托盘常驻，输入统计在本机监听键盘按键次数（不记录具体按键）</span></div>
             <div><span class="k">网络</span><span class="v">不发起任何外部请求；设备授权信息由浏览器保存在本地</span></div>
@@ -298,6 +332,18 @@ export const SettingsView = {
           app.setInputStatsEnabled(!app.settings.inputStatsEnabled);
           return;
         }
+        if (key === 'inputIgnoreKeyRepeat') {
+          app.setInputIgnoreKeyRepeat(!(app.settings.inputIgnoreKeyRepeat !== false));
+          return;
+        }
+        if (key === 'autoStart') {
+          app.setAutoStartOption({ enabled: !app.state.autoStart?.enabled });
+          return;
+        }
+        if (key === 'startMinimized') {
+          app.setAutoStartOption({ startMinimized: !(app.state.autoStart?.startMinimized !== false) });
+          return;
+        }
         app.setSetting(key, !ctx.settings[key]);
         return;
       }
@@ -318,6 +364,25 @@ export const SettingsView = {
     // 输入统计数字实时更新（只改文本，不重建整页）
     paintStats();
     ctx.onDispose(ctx.bus.on('inputstats', paintStats));
+
+    // 开机自启开关状态实时同步（并在打开设置页时重读一次系统登录项状态）
+    const paintAutoStart = (as) => {
+      const state = as || app.state.autoStart;
+      if (!state) return;
+      const btnOn = root.querySelector('[data-toggle="autoStart"]');
+      if (btnOn) {
+        btnOn.classList.toggle('on', !!state.enabled);
+        btnOn.setAttribute('aria-checked', String(!!state.enabled));
+      }
+      const btnMin = root.querySelector('[data-toggle="startMinimized"]');
+      if (btnMin) {
+        btnMin.classList.toggle('on', state.startMinimized !== false);
+        btnMin.setAttribute('aria-checked', String(state.startMinimized !== false));
+        btnMin.closest('.set-row')?.classList.toggle('is-dim', !state.enabled);
+      }
+    };
+    app.refreshAutoStartState();
+    ctx.onDispose(ctx.bus.on('autostart', paintAutoStart));
     // 电量变化时刷新状态摘要（只替换这一块，不重建整页）
     ctx.onDispose(ctx.bus.on('battery', () => {
       const box = root.querySelector('[data-live="battery-status"]');

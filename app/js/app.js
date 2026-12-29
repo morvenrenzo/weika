@@ -21,7 +21,20 @@ import { SettingsView } from './views/settings.js';
 import { WelcomeView } from './views/welcome.js';
 
 const SETTINGS_KEY = 'weikav-local.settings.v1';
-const DEFAULTS = { pollSec: 60, paused: false, lowThreshold: 20, theme: 'dark', modelOverrides: {}, colorwayByModel: {}, macroNames: {}, profileNames: {}, inputStatsEnabled: true };
+const DEFAULTS = {
+  pollSec: 60,
+  paused: false,
+  lowThreshold: 20,
+  theme: 'dark',
+  modelOverrides: {},
+  colorwayByModel: {},
+  hardwareSpecByModel: {},
+  favoriteEffects: [],
+  macroNames: {},
+  profileNames: {},
+  inputStatsEnabled: true,
+  inputIgnoreKeyRepeat: true,
+};
 
 const VIEWS = [DashboardView, LightingView, KeymapView, MacroView, AdvancedView, ProfilesView, DeviceView, SettingsView];
 
@@ -62,17 +75,38 @@ function loadSettings() {
     for (const [model, map] of Object.entries(raw.profileNames || {})) {
       if (map && typeof map === 'object') profileNames[model] = { ...map };
     }
+    const hardwareSpecByModel = {};
+    for (const [family, spec] of Object.entries(raw.hardwareSpecByModel || {})) {
+      if (spec && typeof spec === 'object') {
+        hardwareSpecByModel[family] = {
+          switchName: String(spec.switchName || '').trim().slice(0, 24),
+          keycapName: String(spec.keycapName || '').trim().slice(0, 24),
+        };
+      }
+    }
+    const favSeen = new Set();
+    const favoriteEffects = [];
+    for (const v of Array.isArray(raw.favoriteEffects) ? raw.favoriteEffects : []) {
+      const n = Number(v);
+      if (Number.isInteger(n) && n > 0 && !favSeen.has(n)) {
+        favSeen.add(n);
+        favoriteEffects.push(n);
+      }
+    }
     return {
       ...DEFAULTS,
       ...raw,
       inputStatsEnabled: raw.inputStatsEnabled !== false,
+      inputIgnoreKeyRepeat: raw.inputIgnoreKeyRepeat !== false,
       modelOverrides: { ...(raw.modelOverrides || {}) },
       colorwayByModel: { ...(raw.colorwayByModel || {}) },
+      hardwareSpecByModel,
+      favoriteEffects,
       macroNames,
       profileNames,
     };
   } catch {
-    return { ...DEFAULTS, macroNames: {}, profileNames: {} };
+    return { ...DEFAULTS, modelOverrides: {}, colorwayByModel: {}, hardwareSpecByModel: {}, favoriteEffects: [], macroNames: {}, profileNames: {} };
   }
 }
 
@@ -143,6 +177,7 @@ class App {
       connecting: false,
       profileSwitching: false,
       ambiguous: [],
+      autoStart: { supported: false, enabled: false, startMinimized: true, loaded: false },
     };
     // 桌面端窗体外壳标记：Windows 使用自绘标题栏区域（顶栏可拖拽，右上角为原生窗口控件叠加层）
     if (typeof window !== 'undefined' && window.weikavNative?.platform === 'win32') {
@@ -237,13 +272,20 @@ class App {
       if (this.settings.theme === 'auto') this.applyTheme();
     });
     window.addEventListener('hashchange', () => this._syncViewFromHash());
+    // 屏蔽非输入框空白区域的默认右键菜单（保留输入框复制粘贴，灯效卡片自定义右键菜单仍正常弹出）
+    document.addEventListener('contextmenu', (e) => {
+      if (e.target?.closest?.('input, textarea, [contenteditable="true"]')) return;
+      e.preventDefault();
+    });
     navigator.hid?.addEventListener('disconnect', this._onHidDisconnect);
     navigator.hid?.addEventListener('connect', this._onHidConnect);
 
     const params = new URLSearchParams(location.search);
     const hashView = (location.hash || '').replace(/^#\/?/, '');
     if (hashView && VIEWS.some((v) => v.id === hashView)) this.state.view = hashView;
+    this.inputStats.setIgnoreKeyRepeat(this.settings.inputIgnoreKeyRepeat !== false);
     this.inputStats.setEnabled(this.settings.inputStatsEnabled !== false);
+    this.refreshAutoStartState();
 
     this.render();
 
@@ -706,10 +748,98 @@ class App {
     return on;
   }
 
+  /** 输入统计：忽略长按连发开关 */
+  setInputIgnoreKeyRepeat(enabled) {
+    const on = !!enabled;
+    if (this.settings.inputIgnoreKeyRepeat === on) return on;
+    this.settings.inputIgnoreKeyRepeat = on;
+    saveSettings(this.settings);
+    this.inputStats?.setIgnoreKeyRepeat(on);
+    document.querySelectorAll('[data-toggle="inputIgnoreKeyRepeat"]').forEach((el) => {
+      el.classList.toggle('on', on);
+      el.setAttribute('aria-checked', String(on));
+    });
+    this.bus.emit('settings', this.settings);
+    toast('info', on ? '已开启长按连发去重（推荐）' : '已关闭长按连发去重');
+    return on;
+  }
+
   /** 清空全部输入统计（不影响改键 / 宏 / 灯效等其他设置） */
   resetInputStats() {
     this.inputStats?.reset();
     toast('ok', '已清空输入统计');
+  }
+
+  /** 读取系统开机自启状态（桌面端有效） */
+  async refreshAutoStartState() {
+    const native = typeof window !== 'undefined' ? window.weikavNative : null;
+    if (!native || typeof native.getAutoStart !== 'function') {
+      this.state.autoStart = { supported: false, enabled: false, startMinimized: true, loaded: true };
+      return this.state.autoStart;
+    }
+    try {
+      const res = await native.getAutoStart();
+      this.state.autoStart = {
+        supported: !!res?.supported,
+        enabled: !!res?.enabled,
+        startMinimized: res?.startMinimized !== false,
+        packaged: !!res?.packaged,
+        loaded: true,
+      };
+      this.bus.emit('autostart', this.state.autoStart);
+    } catch {
+      this.state.autoStart = { supported: false, enabled: false, startMinimized: true, loaded: true };
+    }
+    return this.state.autoStart;
+  }
+
+  /** 更新开机自启 / 静默启动到托盘设置 */
+  async setAutoStartOption(patch = {}) {
+    const native = typeof window !== 'undefined' ? window.weikavNative : null;
+    if (!native || typeof native.setAutoStart !== 'function') return this.state.autoStart;
+    try {
+      const res = await native.setAutoStart(patch);
+      this.state.autoStart = {
+        supported: !!res?.supported,
+        enabled: !!res?.enabled,
+        startMinimized: res?.startMinimized !== false,
+        packaged: !!res?.packaged,
+        loaded: true,
+      };
+      this.bus.emit('autostart', this.state.autoStart);
+      if (typeof patch.enabled === 'boolean') {
+        toast('ok', this.state.autoStart.enabled ? '已开启开机自动启动' : '已关闭开机自动启动');
+      } else if (typeof patch.startMinimized === 'boolean') {
+        toast('info', this.state.autoStart.startMinimized ? '开机自启时将隐藏到系统托盘' : '开机自启时将显示主窗口');
+      }
+    } catch (err) {
+      toast('warn', `设置开机自启失败：${err?.message || err}`);
+    }
+    return this.state.autoStart;
+  }
+
+  /* ---------- 灯效收藏 ---------- */
+  isFavoriteEffect(mode) {
+    const n = Number(mode);
+    return Array.isArray(this.settings.favoriteEffects) && this.settings.favoriteEffects.includes(n);
+  }
+
+  toggleFavoriteEffect(mode) {
+    const n = Number(mode);
+    if (!Number.isInteger(n) || n <= 0) return false;
+    const list = Array.isArray(this.settings.favoriteEffects) ? [...this.settings.favoriteEffects] : [];
+    const idx = list.indexOf(n);
+    let added = false;
+    if (idx >= 0) {
+      list.splice(idx, 1);
+    } else {
+      list.push(n);
+      added = true;
+    }
+    this.settings.favoriteEffects = list;
+    saveSettings(this.settings);
+    this.bus.emit('settings', this.settings);
+    return added;
   }
 
   refreshBattery() {
@@ -742,10 +872,10 @@ class App {
   }
 
   currentView() {
+    const v = VIEWS.find((x) => x.id === this.state.view);
+    if (v && !v.needsDevice) return v;
     if (!this.state.device) return WelcomeView;
-    const v = VIEWS.find((x) => x.id === this.state.view) || DashboardView;
-    if (v.needsDevice && !this.state.device) return WelcomeView;
-    return v;
+    return v || DashboardView;
   }
 
   render() {
@@ -777,8 +907,9 @@ class App {
   renderShell() {
     const dev = this.state.device;
     const b = this.state.battery;
+    const curViewId = this.currentView().id;
     const nav = VIEWS.map((v) => {
-      const active = dev && this.state.view === v.id ? 'active' : '';
+      const active = curViewId === v.id ? 'active' : '';
       const disabled = v.needsDevice && !dev ? 'disabled' : '';
       return `<button class="nav-item ${active} ${disabled}" data-nav="${v.id}" ${disabled ? 'disabled' : ''}>
         <span class="nav-ico">${v.icon}</span><span class="nav-label">${esc(v.label)}</span>
@@ -788,6 +919,9 @@ class App {
     // 侧栏底部设备状态卡：清晰的大号电量 + 当前配色缩略图（整卡可点击切换键盘样式）
     const side = document.getElementById('sidebar');
     const sideSkin = dev ? this.skinOf(dev.profile) : null;
+    const sideSpec = dev ? this.hardwareSpecOf(dev.profile) : null;
+    const sideHintParts = [sideSkin?.colorway?.name, sideSpec?.switchName].filter(Boolean);
+    const sideHintText = sideHintParts.length ? sideHintParts.join(' · ') : '外观与轴体配置';
     side.innerHTML = `
       <div class="brand">
         <div class="brand-mark">W</div>
@@ -796,7 +930,7 @@ class App {
       <nav class="nav">${nav}</nav>
       <div class="side-foot">
         ${dev ? `
-          <div class="side-device ${sideSkin?.colorway ? 'has-colorway' : ''}" data-action="open-style" role="button" tabindex="0" title="点击查看 / 切换键盘配色">
+          <div class="side-device ${sideHintParts.length ? 'has-colorway' : ''}" data-action="open-style" role="button" tabindex="0" title="点击修改键盘外观、键帽与轴体配置">
             <div class="side-device-top">
               <span class="dot ${dev.demo ? 'dot-demo' : 'dot-ok'}"></span>
               <span class="side-device-name" title="${esc(dev.profile.displayName)}">${esc(dev.profile.model)}</span>
@@ -806,7 +940,7 @@ class App {
               <span class="side-device-thumb" data-live="side-thumb">${sideSkin?.image ? `<img src="${esc(sideSkin.image)}" alt="${esc(dev.profile.model)} 键盘样式" draggable="false"/>` : `<span class="no-art">${esc(dev.profile.model)}</span>`}</span>
               <div class="side-device-bat" data-live="side-bat">${this._sideBatteryHtml(b)}</div>
             </div>
-            <div class="side-device-hint">${ICONS.palette}<span data-live="side-style-name">${sideSkin?.colorway ? esc(sideSkin.colorway.name) : '默认外观 · 点击换配色'}</span>${ICONS.arrowRight}</div>
+            <div class="side-device-hint">${ICONS.palette}<span data-live="side-style-name">${esc(sideHintText)}</span>${ICONS.arrowRight}</div>
           </div>
           <button class="btn ghost sm block" data-action="disconnect">${ICONS.unplug}<span>断开设备</span></button>
         ` : `
@@ -888,7 +1022,7 @@ class App {
       <div class="sb-bar" data-level="${level}"><i style="width:${pct}%"></i></div>`;
   }
 
-  /* ---------- 键盘配色（官网外观样式） ---------- */
+  /* ---------- 键盘外观配色、轴体与键帽配置 ---------- */
   colorwayList(profileOrModel) {
     return colorwaysFor(profileOrModel);
   }
@@ -898,6 +1032,50 @@ class App {
       ? { model: profileOrModel, image: null }
       : profileOrModel;
     return resolveSkin(profile, this.settings.colorwayByModel || {});
+  }
+
+  /** 当前型号（或型号系列）的自定义键帽与轴体规格 */
+  hardwareSpecOf(profileOrModel) {
+    const model = typeof profileOrModel === 'string' ? profileOrModel : profileOrModel?.model;
+    const key = colorwayFamily(model) || String(model || '').toLowerCase();
+    const hit = key ? this.settings.hardwareSpecByModel?.[key] : null;
+    return {
+      switchName: String(hit?.switchName || '').trim(),
+      keycapName: String(hit?.keycapName || '').trim(),
+    };
+  }
+
+  /** 一次性保存外观配色 + 键帽 + 轴体配置（选完点确定后落盘并刷新主界面） */
+  setHardwareConfig(profileOrModel, { colorwayId, switchName, keycapName } = {}) {
+    const model = typeof profileOrModel === 'string' ? profileOrModel : profileOrModel?.model;
+    if (!model) return false;
+    const family = colorwayFamily(model);
+    const specKey = family || String(model).toLowerCase();
+
+    if (family && colorwayId !== undefined) {
+      if (!this.settings.colorwayByModel) this.settings.colorwayByModel = {};
+      const cw = colorwayById(model, colorwayId);
+      if (cw) this.settings.colorwayByModel[family] = cw.id;
+      else delete this.settings.colorwayByModel[family];
+    }
+
+    if (switchName !== undefined || keycapName !== undefined) {
+      if (!this.settings.hardwareSpecByModel) this.settings.hardwareSpecByModel = {};
+      const prev = this.hardwareSpecOf(model);
+      const nextSwitch = switchName !== undefined ? String(switchName || '').trim().slice(0, 24) : prev.switchName;
+      const nextKeycap = keycapName !== undefined ? String(keycapName || '').trim().slice(0, 24) : prev.keycapName;
+      if (nextSwitch || nextKeycap) {
+        this.settings.hardwareSpecByModel[specKey] = { switchName: nextSwitch, keycapName: nextKeycap };
+      } else {
+        delete this.settings.hardwareSpecByModel[specKey];
+      }
+    }
+
+    saveSettings(this.settings);
+    this.bus.emit('settings', this.settings);
+    this.render();
+    toast('ok', `已保存 ${model} 外观与配置`);
+    return true;
   }
 
   setColorway(profileOrModel, colorwayId) {

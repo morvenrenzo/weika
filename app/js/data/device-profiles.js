@@ -1813,7 +1813,7 @@ export const DEVICE_PROFILES = [
   "pid": 34828,
   "transport": "usb",
   "image": "assets/keyboards/NUT75.png",
-  "keyCount": 80,
+  "keyCount": 81,
   "rows": [
    [
     {
@@ -1908,6 +1908,12 @@ export const DEVICE_PROFILES = [
     }
    ],
    [
+    {
+     "v": 16,
+     "n": "~ `",
+     "c": "",
+     "kc": 53
+    },
     {
      "v": 17,
      "n": "1 !",
@@ -3885,7 +3891,7 @@ export const DEVICE_PROFILES = [
   "pid": 65273,
   "transport": "24g",
   "image": "assets/keyboards/NUT75.png",
-  "keyCount": 80,
+  "keyCount": 81,
   "rows": [
    [
     {
@@ -3980,6 +3986,12 @@ export const DEVICE_PROFILES = [
     }
    ],
    [
+    {
+     "v": 16,
+     "n": "~ `",
+     "c": "",
+     "kc": 53
+    },
     {
      "v": 17,
      "n": "1 !",

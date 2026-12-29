@@ -94,10 +94,12 @@ export function formatInputCount(n) {
 export class InputStatsManager {
   constructor({ native = null, now = () => Date.now(), onChange = null } = {}) {
     this.native = native && typeof native.setInputStatsEnabled === 'function' ? native : null;
+    this.authoritative = !!(this.native && typeof this.native.getInputStats === 'function' && typeof this.native.onInputSync === 'function');
     this.now = now;
     this.onChange = onChange;
     this.data = this._load();
     this.enabled = false;
+    this.ignoreKeyRepeat = true;
     this.source = this.native ? 'global' : 'page';
     // 桌面端等待主进程回执（null）；浏览器版没有系统级钩子（false）
     this.hookAvailable = this.native ? null : false;
@@ -108,19 +110,47 @@ export class InputStatsManager {
     this._dirty = false;
     this._lastDay = dayKey(this.now());
 
-    this._onPageKeyDown = () => { this.add(1); };
+    this._onPageKeyDown = (e) => {
+      if (this.ignoreKeyRepeat && e?.repeat) return;
+      this.add(1);
+    };
     this._onPageHide = () => this.flush();
 
     if (this.native) {
-      if (typeof this.native.onInputCount === 'function') {
-        this._unsubs.push(this.native.onInputCount((p) => this._onNativeCount(p)));
-      }
-      if (typeof this.native.onInputStatus === 'function') {
-        this._unsubs.push(this.native.onInputStatus((p) => this._onNativeStatus(p)));
+      if (this.authoritative) {
+        this._unsubs.push(this.native.onInputSync((p) => this._onNativeSync(p)));
+        this._bootstrapNative();
+      } else {
+        if (typeof this.native.onInputCount === 'function') {
+          this._unsubs.push(this.native.onInputCount((p) => this._onNativeCount(p)));
+        }
+        if (typeof this.native.onInputStatus === 'function') {
+          this._unsubs.push(this.native.onInputStatus((p) => this._onNativeStatus(p)));
+        }
       }
     }
     if (typeof window !== 'undefined' && window.addEventListener) {
       window.addEventListener('pagehide', this._onPageHide);
+    }
+  }
+
+  /** 桌面端初始化：将旧 localStorage 历史无损合并到主进程文件存储，并拉取主进程权威快照 */
+  async _bootstrapNative() {
+    try {
+      const localRaw = this._readLocalRaw();
+      if (localRaw && typeof this.native.mergeLegacyInputStats === 'function') {
+        const merged = await this.native.mergeLegacyInputStats(localRaw);
+        if (merged) {
+          this._onNativeSync(merged);
+          // 合并成功后清除旧 localStorage 副本，避免后续清空统计后被旧数据复活
+          try { if (typeof localStorage !== 'undefined') localStorage.removeItem(INPUT_STATS_KEY); } catch { /* ignore */ }
+          return;
+        }
+      }
+      const snap = await this.native.getInputStats();
+      if (snap) this._onNativeSync(snap);
+    } catch (err) {
+      console.warn('[input-stats] 同步主进程统计失败：', err);
     }
   }
 
@@ -129,20 +159,29 @@ export class InputStatsManager {
     return !!this.native;
   }
 
-  _load() {
+  _readLocalRaw() {
     try {
       let raw = typeof localStorage !== 'undefined'
         ? JSON.parse(localStorage.getItem(INPUT_STATS_KEY) || 'null')
         : null;
-      // 桌面端一次性迁移：首次读到空时取回旧 origin 的输入统计并立即落盘
-      if (!raw && typeof localStorage !== 'undefined' && typeof window !== 'undefined' && window.weikavLegacy?.inputStats) {
-        try {
-          const legacy = window.weikavLegacy.inputStats;
-          if (legacy && typeof legacy === 'object' && legacy.v === 1 && legacy.days && typeof legacy.days === 'object') {
-            raw = legacy;
-            localStorage.setItem(INPUT_STATS_KEY, JSON.stringify(legacy));
-          }
-        } catch { /* ignore */ }
+      // 桌面端一次性迁移：首次读到空时取回旧 origin 的输入统计
+      if (!raw && typeof window !== 'undefined' && window.weikavLegacy?.inputStats) {
+        const legacy = window.weikavLegacy.inputStats;
+        if (legacy && typeof legacy === 'object' && legacy.v === 1 && legacy.days && typeof legacy.days === 'object') {
+          raw = legacy;
+        }
+      }
+      return raw;
+    } catch {
+      return null;
+    }
+  }
+
+  _load() {
+    try {
+      const raw = this._readLocalRaw();
+      if (raw && !this.authoritative && typeof localStorage !== 'undefined') {
+        try { localStorage.setItem(INPUT_STATS_KEY, JSON.stringify(raw)); } catch { /* ignore */ }
       }
       return normalizeInputStats(raw);
     } catch {
@@ -151,6 +190,7 @@ export class InputStatsManager {
   }
 
   _write() {
+    if (this.authoritative) return; // 桌面端由主进程原子落盘，不在渲染层重复写 localStorage
     try {
       if (typeof localStorage === 'undefined') return;
       pruneInputStats(this.data, this.now());
@@ -171,6 +211,7 @@ export class InputStatsManager {
   }
 
   _scheduleSave() {
+    if (this.authoritative) return;
     this._dirty = true;
     if (this._saveTimer) return;
     this._saveTimer = setTimeout(() => this._saveNow(), 1200);
@@ -207,10 +248,24 @@ export class InputStatsManager {
     const source = this.enabled ? (this.native ? this.source : 'page') : 'off';
     return {
       enabled: this.enabled,
+      ignoreKeyRepeat: this.ignoreKeyRepeat,
       source,
       desktop: this.isDesktop,
       hookAvailable: this.hookAvailable,
     };
+  }
+
+  /** 开启 / 关闭长按连发去重 */
+  setIgnoreKeyRepeat(on) {
+    const want = !!on;
+    this.ignoreKeyRepeat = want;
+    if (this.authoritative && typeof this.native.setInputStatsConfig === 'function') {
+      this.native.setInputStatsConfig({ ignoreKeyRepeat: want })
+        .then((p) => { if (p) this._onNativeSync(p); })
+        .catch(() => {});
+    }
+    this._emitNow();
+    return this.status();
   }
 
   /** 开启 / 关闭统计（关闭只停止计数，历史数据保留） */
@@ -226,14 +281,26 @@ export class InputStatsManager {
           this.source = 'global';
           this._detachPage();
         }
-        try { this.native.setInputStatsEnabled(true); } catch { this._fallbackToPage(); }
+        if (this.authoritative && typeof this.native.setInputStatsConfig === 'function') {
+          this.native.setInputStatsConfig({ enabled: true, ignoreKeyRepeat: this.ignoreKeyRepeat })
+            .then((p) => { if (p) this._onNativeSync(p); })
+            .catch(() => this._fallbackToPage());
+        } else {
+          try { this.native.setInputStatsEnabled(true); } catch { this._fallbackToPage(); }
+        }
       } else {
         this.source = 'page';
         this._attachPage();
       }
     } else {
       if (this.native) {
-        try { this.native.setInputStatsEnabled(false); } catch { /* ignore */ }
+        if (this.authoritative && typeof this.native.setInputStatsConfig === 'function') {
+          this.native.setInputStatsConfig({ enabled: false })
+            .then((p) => { if (p) this._onNativeSync(p); })
+            .catch(() => {});
+        } else {
+          try { this.native.setInputStatsEnabled(false); } catch { /* ignore */ }
+        }
       }
       this._detachPage();
       this.source = this.native ? 'global' : 'page';
@@ -261,15 +328,40 @@ export class InputStatsManager {
     this._pageAttached = false;
   }
 
+  _onNativeSync(payload) {
+    if (!payload || typeof payload !== 'object') return;
+    if (payload.data) {
+      this.data = normalizeInputStats(payload.data);
+    }
+    if (typeof payload.ignoreKeyRepeat === 'boolean') {
+      this.ignoreKeyRepeat = payload.ignoreKeyRepeat;
+    }
+    if (payload.available !== null && payload.available !== undefined) {
+      this.hookAvailable = !!payload.available;
+    }
+    if (!this.enabled) {
+      this.source = 'global';
+      this._detachPage();
+    } else if (this.hookAvailable === false) {
+      this.source = 'page';
+      this._attachPage();
+    } else {
+      this.source = 'global';
+      this._detachPage();
+    }
+    this._emitNow();
+  }
+
   _onNativeCount(payload) {
+    if (this.authoritative) return;
     const n = Math.floor(Number(payload?.count) || 0);
     if (n > 0) this.add(n);
   }
 
   _onNativeStatus(payload) {
+    if (this.authoritative) return;
     if (!payload || typeof payload !== 'object') return;
     if (payload.enabled === false) {
-      // 关闭回执：保留上一次可用性结论即可，不改变数据源
       if (!this.enabled) this.source = this.native ? 'global' : 'page';
       return;
     }
@@ -313,8 +405,15 @@ export class InputStatsManager {
   /** 清空全部统计（今日 / 昨天 / 本周 / 本月 / 总输入归零） */
   reset() {
     this.data = { total: 0, days: {} };
-    this._dirty = true;
-    this._saveNow();
+    try { if (typeof localStorage !== 'undefined') localStorage.removeItem(INPUT_STATS_KEY); } catch { /* ignore */ }
+    if (this.authoritative && typeof this.native.resetInputStats === 'function') {
+      this.native.resetInputStats()
+        .then((p) => { if (p) this._onNativeSync(p); })
+        .catch(() => {});
+    } else {
+      this._dirty = true;
+      this._saveNow();
+    }
     this._emitNow();
   }
 

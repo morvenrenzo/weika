@@ -1,7 +1,8 @@
-// Electron 主进程：内置静态服务 + WebHID 自动授权 + 系统托盘电量 + 托盘快捷开关灯
-const { app, BrowserWindow, Tray, Menu, nativeImage, nativeTheme, session, ipcMain, shell, protocol } = require('electron');
+// Electron 主进程：内置静态服务 + WebHID 自动授权 + 系统托盘电量 + 托盘快捷开关灯 + 权威输入统计 + 开机自启
+const { app, BrowserWindow, Tray, Menu, nativeImage, nativeTheme, session, ipcMain, shell, protocol, powerMonitor } = require('electron');
 const fs = require('node:fs');
 const path = require('node:path');
+const { InputStatsStore } = require('./input-stats-store.cjs');
 
 const APP_ORIGIN = 'app://weikav'; // 固定源：localStorage / IndexedDB 按 origin 隔离，origin 固定才能持久保存设置
 
@@ -15,6 +16,8 @@ const APP_DIR = path.join(APP_ROOT, 'app');
 const ICON_ICO = path.join(APP_ROOT, 'build', 'icon.ico');
 const TRAY_PNG = path.join(APP_ROOT, 'build', 'tray.png');
 const DEMO = process.argv.includes('--demo');
+const AUTOSTART_ARG = '--autostart';
+const MINIMIZED_ARG = '--minimized';
 const DEBUG_DIR = process.env.WEIKAV_DEBUG_DIR || '';
 const CUSTOM_TITLEBAR = process.platform === 'win32';
 const TITLEBAR_HEIGHT = 40;
@@ -291,9 +294,11 @@ function dumpDebug() {
           inputStats: {
             enabled: inputHookRunning,
             available: inputHookLoaded ? !inputHookUnavailable : null,
-            pending: inputPending,
+            ignoreKeyRepeat: !!desktopConfig.ignoreKeyRepeat,
+            total: inputStatsStore ? inputStatsStore.data.total : 0,
             error: inputHookError,
           },
+          autoStart: readAutoStartState(),
           at: Date.now(),
         },
         null,
@@ -337,35 +342,170 @@ function applyTitlebarTheme(payload) {
   scheduleDebugDump();
 }
 
-/* ---------- 输入统计（系统级键盘计数，只计数不记录按了什么键） ---------- */
+/* ---------- 桌面壳配置与开机自启（HKCU\...\Run，普通用户权限，无 UAC 弹窗） ---------- */
+const DESKTOP_CONFIG_DEFAULTS = {
+  autoStart: false,
+  startMinimized: true,
+  inputStatsEnabled: true,
+  ignoreKeyRepeat: true,
+  legacyStatsMigrated: false,
+};
+let desktopConfig = { ...DESKTOP_CONFIG_DEFAULTS };
+
+function desktopConfigPath() {
+  return path.join(app.getPath('userData'), 'desktop-config.json');
+}
+
+function loadDesktopConfig() {
+  try {
+    const p = desktopConfigPath();
+    if (!fs.existsSync(p)) return { ...DESKTOP_CONFIG_DEFAULTS };
+    const raw = JSON.parse(fs.readFileSync(p, 'utf8'));
+    if (!raw || typeof raw !== 'object') return { ...DESKTOP_CONFIG_DEFAULTS };
+    return {
+      autoStart: !!raw.autoStart,
+      startMinimized: raw.startMinimized !== false,
+      inputStatsEnabled: raw.inputStatsEnabled !== false,
+      ignoreKeyRepeat: raw.ignoreKeyRepeat !== false,
+      legacyStatsMigrated: !!raw.legacyStatsMigrated,
+    };
+  } catch {
+    return { ...DESKTOP_CONFIG_DEFAULTS };
+  }
+}
+
+function saveDesktopConfig() {
+  try {
+    const p = desktopConfigPath();
+    fs.mkdirSync(path.dirname(p), { recursive: true });
+    const tmp = `${p}.${process.pid}.tmp`;
+    const body = JSON.stringify(desktopConfig, null, 2);
+    fs.writeFileSync(tmp, body, 'utf8');
+    try { fs.renameSync(tmp, p); } catch { fs.writeFileSync(p, body, 'utf8'); try { fs.unlinkSync(tmp); } catch { /* ignore */ } }
+  } catch (err) {
+    console.warn('[desktop-config] 保存失败：', err?.message || err);
+  }
+}
+
+function getLoginArgs(startMinimized) {
+  const args = app.isPackaged ? [] : [APP_ROOT];
+  args.push(AUTOSTART_ARG);
+  if (startMinimized) args.push(MINIMIZED_ARG);
+  return args;
+}
+
+function isAutoStartSupported() {
+  return process.platform === 'win32' || process.platform === 'darwin';
+}
+
+function readAutoStartState() {
+  const supported = isAutoStartSupported();
+  if (!supported) {
+    return { supported: false, enabled: false, startMinimized: desktopConfig.startMinimized, packaged: app.isPackaged };
+  }
+  let enabled = !!desktopConfig.autoStart;
+  try {
+    const args = getLoginArgs(desktopConfig.startMinimized);
+    const info = app.getLoginItemSettings({ path: process.execPath, args });
+    if (typeof info?.openAtLogin === 'boolean') {
+      enabled = info.openAtLogin && info.executableWillLaunchAtLogin !== false;
+    }
+  } catch { /* ignore */ }
+  return {
+    supported: true,
+    enabled,
+    startMinimized: !!desktopConfig.startMinimized,
+    packaged: app.isPackaged,
+    execPath: process.execPath,
+  };
+}
+
+function applyAutoStart(payload = {}) {
+  const supported = isAutoStartSupported();
+  if (typeof payload.startMinimized === 'boolean') {
+    desktopConfig.startMinimized = payload.startMinimized;
+  }
+  if (typeof payload.enabled === 'boolean') {
+    desktopConfig.autoStart = payload.enabled;
+  }
+  saveDesktopConfig();
+  if (!supported) return readAutoStartState();
+  try {
+    if (desktopConfig.autoStart) {
+      app.setLoginItemSettings({
+        openAtLogin: true,
+        path: process.execPath,
+        args: getLoginArgs(desktopConfig.startMinimized),
+      });
+    } else {
+      // 同时按当前参数与空参数取消，确保干净移除 HKCU\...\Run 项
+      app.setLoginItemSettings({
+        openAtLogin: false,
+        path: process.execPath,
+        args: getLoginArgs(desktopConfig.startMinimized),
+      });
+      app.setLoginItemSettings({
+        openAtLogin: false,
+        path: process.execPath,
+        args: [],
+      });
+    }
+  } catch (err) {
+    console.warn('[autostart] 设置开机自启失败：', err?.message || err);
+  }
+  scheduleDebugDump();
+  return readAutoStartState();
+}
+
+function syncAutoStartOnBoot() {
+  if (!isAutoStartSupported() || !desktopConfig.autoStart) return;
+  try {
+    // 升级版本后可执行路径会变（如 app-1.3.8 -> app-1.3.9），自动刷新到当前 exe 路径
+    const current = readAutoStartState();
+    if (!current.enabled) {
+      // 仅当任务管理器未显式禁用（executableWillLaunchAtLogin !== false）时同步路径
+      const rawInfo = app.getLoginItemSettings({ path: process.execPath, args: getLoginArgs(desktopConfig.startMinimized) });
+      if (rawInfo?.executableWillLaunchAtLogin === false) {
+        desktopConfig.autoStart = false;
+        saveDesktopConfig();
+        return;
+      }
+      app.setLoginItemSettings({
+        openAtLogin: true,
+        path: process.execPath,
+        args: getLoginArgs(desktopConfig.startMinimized),
+      });
+    }
+  } catch { /* ignore */ }
+}
+
+/* ---------- 输入统计（主进程权威引擎：只计数不记录按键，长按连发去重 + 原子落盘 + 休眠自恢复） ---------- */
+let inputStatsStore = null;
 let inputHook = null;
 let inputHookLoaded = false;
 let inputHookRunning = false;
 let inputHookUnavailable = false;
 let inputHookError = '';
-let inputPending = 0;
-let inputFlushTimer = null;
 
 function sendToRenderer(channel, payload) {
   if (!mainWindow || mainWindow.isDestroyed()) return;
   try { mainWindow.webContents.send(channel, payload); } catch { /* ignore */ }
 }
 
-/** 把主进程累计的按键次数按 ~400ms 批量上报渲染层，避免每次按键都走 IPC */
-function flushInputCount() {
-  if (inputFlushTimer) {
-    clearTimeout(inputFlushTimer);
-    inputFlushTimer = null;
-  }
-  if (!inputPending) return;
-  const count = inputPending;
-  inputPending = 0;
-  sendToRenderer('native:input-count', { count });
+function getInputPayload() {
+  return {
+    data: inputStatsStore ? inputStatsStore.snapshot() : { v: 1, total: 0, days: {} },
+    enabled: !!desktopConfig.inputStatsEnabled,
+    ignoreKeyRepeat: !!desktopConfig.ignoreKeyRepeat,
+    available: inputHookLoaded ? !inputHookUnavailable : null,
+    running: inputHookRunning,
+    error: inputHookError,
+  };
 }
 
-function scheduleInputFlush() {
-  if (inputFlushTimer) return;
-  inputFlushTimer = setTimeout(flushInputCount, 400);
+function broadcastInputSync() {
+  sendToRenderer('native:input-sync', getInputPayload());
+  scheduleDebugDump();
 }
 
 function loadInputHook() {
@@ -376,10 +516,13 @@ function loadInputHook() {
     const mod = require('uiohook-napi');
     const hook = mod?.uIOhook;
     if (!hook || typeof hook.start !== 'function') throw new Error('uiohook-napi 模块不可用');
-    hook.on('keydown', () => {
-      if (!inputHookRunning) return;
-      inputPending += 1;
-      scheduleInputFlush();
+    hook.on('keydown', (e) => {
+      if (!inputHookRunning || !inputStatsStore) return;
+      inputStatsStore.recordKeyDown(e);
+    });
+    hook.on('keyup', (e) => {
+      if (!inputStatsStore) return;
+      inputStatsStore.recordKeyUp(e);
     });
     inputHook = hook;
     inputHookUnavailable = false;
@@ -395,22 +538,28 @@ function loadInputHook() {
 
 function setInputStatsEnabled(enabled) {
   const on = !!enabled;
+  desktopConfig.inputStatsEnabled = on;
+  saveDesktopConfig();
   if (!on) {
     inputHookRunning = false;
-    flushInputCount();
+    inputStatsStore?.clearPressedKeys();
+    inputStatsStore?.flushSync();
     if (inputHook) {
       try { inputHook.stop(); } catch { /* ignore */ }
     }
-    sendToRenderer('native:input-status', { enabled: false, available: false });
-    return;
+    sendToRenderer('native:input-status', { enabled: false, available: inputHookLoaded ? !inputHookUnavailable : false });
+    broadcastInputSync();
+    return getInputPayload();
   }
   const hook = loadInputHook();
   if (!hook) {
     sendToRenderer('native:input-status', { enabled: true, available: false, error: inputHookError });
-    return;
+    broadcastInputSync();
+    return getInputPayload();
   }
   if (!inputHookRunning) {
     try {
+      inputStatsStore?.clearPressedKeys();
       hook.start();
       inputHookRunning = true;
     } catch (err) {
@@ -419,21 +568,77 @@ function setInputStatsEnabled(enabled) {
       inputHookError = err?.message || String(err);
       console.warn('[input-stats] 启动全局键盘监听失败：', inputHookError);
       sendToRenderer('native:input-status', { enabled: true, available: false, error: inputHookError });
-      return;
+      broadcastInputSync();
+      return getInputPayload();
     }
   }
   sendToRenderer('native:input-status', { enabled: true, available: true });
+  broadcastInputSync();
+  return getInputPayload();
+}
+
+function updateInputConfig(payload = {}) {
+  if (typeof payload.ignoreKeyRepeat === 'boolean') {
+    desktopConfig.ignoreKeyRepeat = payload.ignoreKeyRepeat;
+    inputStatsStore?.setIgnoreKeyRepeat(desktopConfig.ignoreKeyRepeat);
+    saveDesktopConfig();
+  }
+  if (typeof payload.enabled === 'boolean') {
+    return setInputStatsEnabled(payload.enabled);
+  }
+  broadcastInputSync();
+  return getInputPayload();
+}
+
+function restartInputHookIfRunning() {
+  if (!desktopConfig.inputStatsEnabled || !inputHook || inputHookUnavailable) return;
+  inputStatsStore?.clearPressedKeys();
+  try {
+    inputHook.stop();
+  } catch { /* ignore */ }
+  inputHookRunning = false;
+  try {
+    inputHook.start();
+    inputHookRunning = true;
+  } catch (err) {
+    inputHookRunning = false;
+    inputHookUnavailable = true;
+    inputHookError = err?.message || String(err);
+    console.warn('[input-stats] 唤醒后重建全局键盘监听失败：', inputHookError);
+  }
+  broadcastInputSync();
 }
 
 function stopInputHook() {
   inputHookRunning = false;
-  if (inputFlushTimer) {
-    clearTimeout(inputFlushTimer);
-    inputFlushTimer = null;
-  }
+  inputStatsStore?.clearPressedKeys();
+  inputStatsStore?.flushSync();
   if (inputHook) {
     try { inputHook.stop(); } catch { /* ignore */ }
   }
+}
+
+function setupPowerMonitor() {
+  if (!powerMonitor) return;
+  powerMonitor.on('suspend', () => {
+    inputStatsStore?.clearPressedKeys();
+    inputStatsStore?.flushSync();
+  });
+  powerMonitor.on('shutdown', () => {
+    inputStatsStore?.clearPressedKeys();
+    inputStatsStore?.flushSync();
+  });
+  powerMonitor.on('lock-screen', () => {
+    inputStatsStore?.clearPressedKeys();
+    inputStatsStore?.flushSync();
+  });
+  powerMonitor.on('resume', () => {
+    // 系统休眠唤醒后重建 WH_KEYBOARD_LL 钩子，防止静默脱钩
+    setTimeout(() => restartInputHookIfRunning(), 500);
+  });
+  powerMonitor.on('unlock-screen', () => {
+    setTimeout(() => restartInputHookIfRunning(), 300);
+  });
 }
 
 /* ---------- 窗口 ---------- */
@@ -454,7 +659,7 @@ function quitApp() {
   app.quit();
 }
 
-function createWindow(url) {
+function createWindow(url, { startHidden = false } = {}) {
   mainWindow = new BrowserWindow({
     width: 1440,
     height: 950,
@@ -480,10 +685,21 @@ function createWindow(url) {
   });
   Menu.setApplicationMenu(null);
 
-  mainWindow.once('ready-to-show', () => mainWindow.show());
+  mainWindow.once('ready-to-show', () => {
+    if (!startHidden) mainWindow.show();
+  });
   if (CUSTOM_TITLEBAR) {
     try {
       mainWindow.setTitleBarOverlay({ color: titlebarTheme.color, symbolColor: titlebarTheme.symbolColor, height: TITLEBAR_HEIGHT });
+    } catch { /* ignore */ }
+    // 屏蔽自定义标题栏拖拽区右键触发的 Windows 原生系统菜单（移动 / 大小 / 最小化等）
+    try {
+      const WM_INITMENU = 0x0116;
+      mainWindow.hookWindowMessage(WM_INITMENU, () => {
+        if (!mainWindow || mainWindow.isDestroyed()) return;
+        mainWindow.setEnabled(false);
+        mainWindow.setEnabled(true);
+      });
     } catch { /* ignore */ }
   }
   mainWindow.on('close', (e) => {
@@ -590,9 +806,31 @@ function setupIpc() {
     setInputStatsEnabled(!!enabled);
   });
 
+  ipcMain.handle('input-stats:get', () => getInputPayload());
+  ipcMain.handle('input-stats:set-config', (_e, payload) => updateInputConfig(payload));
+  ipcMain.handle('input-stats:reset', () => {
+    desktopConfig.legacyStatsMigrated = true;
+    saveDesktopConfig();
+    inputStatsStore?.reset();
+    return getInputPayload();
+  });
+  ipcMain.handle('input-stats:merge-legacy', (_e, raw) => {
+    if (!desktopConfig.legacyStatsMigrated) {
+      inputStatsStore?.mergeLegacy(raw);
+      desktopConfig.legacyStatsMigrated = true;
+      saveDesktopConfig();
+    }
+    return getInputPayload();
+  });
+
+  ipcMain.handle('native:autostart-get', () => readAutoStartState());
+  ipcMain.handle('native:autostart-set', (_e, payload) => applyAutoStart(payload));
+
   // 渲染层首次读取设置时同步取走旧 origin 残留的设置与输入统计（一次性迁移）
   ipcMain.on('native:legacy-storage', (e) => {
-    e.returnValue = legacyStorage;
+    e.returnValue = desktopConfig.legacyStatsMigrated
+      ? { settings: legacyStorage.settings, inputStats: null }
+      : legacyStorage;
   });
 }
 
@@ -604,9 +842,34 @@ if (!gotLock) {
   app.on('second-instance', () => showWindow());
 
   app.whenReady().then(async () => {
+    desktopConfig = loadDesktopConfig();
+    syncAutoStartOnBoot();
+
     setupHidPermission();
     setupIpc();
+    setupPowerMonitor();
     legacyStorage = extractLegacyStorage();
+
+    // 在窗口加载前即初始化权威输入统计并启动全局钩子，消除开机早期漏计
+    const statsFile = path.join(app.getPath('userData'), 'input-stats.json');
+    const hadStatsFile = fs.existsSync(statsFile);
+    inputStatsStore = new InputStatsStore({
+      filePath: statsFile,
+      ignoreKeyRepeat: desktopConfig.ignoreKeyRepeat,
+      onChange: () => broadcastInputSync(),
+    });
+    if (!desktopConfig.legacyStatsMigrated && !hadStatsFile && legacyStorage.inputStats) {
+      inputStatsStore.mergeLegacy(legacyStorage.inputStats);
+      desktopConfig.legacyStatsMigrated = true;
+      saveDesktopConfig();
+    } else if (hadStatsFile && !desktopConfig.legacyStatsMigrated) {
+      desktopConfig.legacyStatsMigrated = true;
+      saveDesktopConfig();
+    }
+    if (desktopConfig.inputStatsEnabled) {
+      setInputStatsEnabled(true);
+    }
+
     try {
       registerAppProtocol(APP_DIR);
     } catch (err) {
@@ -615,18 +878,24 @@ if (!gotLock) {
       return;
     }
     const url = DEMO ? `${APP_ORIGIN}/index.html?demo=weikav-nut75-usb` : `${APP_ORIGIN}/index.html`;
-    if (DEBUG_DIR) console.log('[weikav] loading', url);
-    createWindow(url);
+    const startHidden = process.argv.includes(MINIMIZED_ARG)
+      || (process.argv.includes(AUTOSTART_ARG) && desktopConfig.startMinimized);
+    if (DEBUG_DIR) console.log('[weikav] loading', url, { startHidden });
+    createWindow(url, { startHidden });
     createTray();
     refreshTray();
   });
 
-  app.on('before-quit', () => { quitting = true; });
+  app.on('before-quit', () => {
+    quitting = true;
+    inputStatsStore?.flushSync();
+  });
   app.on('window-all-closed', () => {
     // 托盘常驻：窗口只是隐藏时不退出；真退出走 quitApp()
     if (quitting) app.quit();
   });
   app.on('will-quit', () => {
     stopInputHook();
+    inputStatsStore?.dispose();
   });
 }

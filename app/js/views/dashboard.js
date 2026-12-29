@@ -29,11 +29,12 @@ function inputStatusInfo(app) {
   }
   const source = desktop && mgr?.source !== 'page' ? 'global' : 'page';
   if (source === 'global') {
+    const repeatTip = app.settings.inputIgnoreKeyRepeat !== false ? '已过滤长按连发，' : '';
     return {
       on: true,
       cls: 'is-live',
       label: '系统级监听中',
-      foot: '只统计本机键盘按键次数，不记录按了哪些键、不联网上传；退出驱动或关闭开关期间不计数。',
+      foot: `只统计本机键盘按键次数（${repeatTip}休眠唤醒自动恢复），不记录具体按键、不联网上传；管理员权限窗口受 Windows 安全隔离限制不计数。`,
     };
   }
   if (desktop) {
@@ -117,13 +118,17 @@ export const DashboardView = {
     const p = dev.profile;
     const ambiguous = state.ambiguous || [];
     const app = ctx.app;
-    const cws = app.colorwayList(p);
     const skin = app.skinOf(p);
     const activeCw = skin.colorway;
+    const hwSpec = app.hardwareSpecOf(p);
     const profMax = maxProfilesOf(info);
     const profCur = activeProfileIndex(info);
     const profLabel = app.profileName(profCur, p.model);
     const profCustom = profLabel !== `配置 ${profCur + 1}` ? profLabel : '';
+    // 若产品名已包含当前型号（如 NUT75）或用户已手动确认型号，不再在概览主卡占行提示多型号歧义
+    const pnLower = (dev.hidDevice.productName || '').toLowerCase();
+    const modelConfident = pnLower.includes(p.model.toLowerCase()) || !!settings.modelOverrides?.[`${dev.hidDevice.vendorId}:${dev.hidDevice.productId}:${(dev.hidDevice.productName || '').trim()}`];
+    const showAmbiguousInline = ambiguous.length > 1 && !dev.demo && !modelConfident;
     // 部分固件（如 VEGA108 2.4G）把工作模式字节误报为蓝牙，而收录型号均无蓝牙：
     // 上报值与型号档案能力不符时以档案的连接方式为准
     const wmRaw = WORK_MODES[info.workMode] || '';
@@ -144,7 +149,7 @@ export const DashboardView = {
         <div class="dash-top">
           <section class="panel device-hero">
             <div class="device-hero-main" data-role="hero-main">
-              <div class="device-art ${activeCw ? 'has-colorway' : ''}" data-open-style role="button" tabindex="0" title="点击查看 / 切换键盘配色">
+              <div class="device-art ${activeCw ? 'has-colorway' : ''}" data-open-style role="button" tabindex="0" title="点击修改键盘外观、键帽与轴体配置">
                 ${skin.image ? `<img src="${esc(skin.image)}" alt="${esc(p.model)}${activeCw ? ` · ${esc(activeCw.name)}` : ''}" draggable="false"/>` : `<div class="no-art big"><span>${esc(p.model)}</span><small>${p.keyCount} 键</small></div>`}
               </div>
               <div class="device-meta">
@@ -159,7 +164,15 @@ export const DashboardView = {
                   <span class="kv"><span class="k">PID</span><code>0x${(dev.hidDevice.productId || p.pid).toString(16).toUpperCase().padStart(4, '0')}</code></span>
                   <span class="kv"><span class="k">产品名</span><code title="${esc(dev.hidDevice.productName || '')}">${esc(dev.hidDevice.productName || '—')}</code></span>
                 </div>
-                ${ambiguous.length > 1 && !dev.demo ? `
+                <div class="device-spec-row">
+                  <span class="spec-chip"><small>外观</small><b>${esc(activeCw ? activeCw.name : '默认外观')}</b></span>
+                  ${hwSpec.keycapName ? `<span class="spec-chip"><small>键帽</small><b>${esc(hwSpec.keycapName)}</b></span>` : ''}
+                  ${hwSpec.switchName ? `<span class="spec-chip is-switch"><small>轴体</small><b>${esc(hwSpec.switchName)}</b></span>` : ''}
+                  <button class="spec-edit-btn" data-open-style type="button" title="修改键盘配色、键帽与轴体信息">
+                    ${ICONS.edit}<span>${hwSpec.switchName || hwSpec.keycapName || activeCw ? '编辑配置' : '设置外观 / 轴体'}</span>
+                  </button>
+                </div>
+                ${showAmbiguousInline ? `
                   <div class="model-switch">
                     <label class="k">识别到的型号</label>
                     <select data-model-select>
@@ -167,23 +180,6 @@ export const DashboardView = {
                     </select>
                     <span class="muted">同一 PID 对应多个型号时，选错会导致按键布局与灯效范围不一致</span>
                   </div>` : ''}
-              </div>
-            </div>
-            <div class="colorway-row">
-              <div class="colorway-row-head">
-                <span class="colorway-k">${ICONS.palette}<span>键盘配色</span></span>
-                <span class="muted">${cws.length ? `读取自维咖官网 · 共 ${cws.length} 款 · 点击切换外观` : '该型号暂无官网配色，当前为默认官方效果图'}</span>
-              </div>
-              <div class="colorway-list" role="group" aria-label="键盘配色">
-                <button class="cw-chip ${activeCw ? '' : 'on'}" data-colorway="default" type="button" aria-pressed="${!activeCw}" title="默认官方效果图">
-                  <span class="cw-thumb is-render">${p.image ? `<img src="${esc(p.image)}" alt="默认效果图" draggable="false" loading="lazy"/>` : `<span class="cw-noimg">${esc(p.model)}</span>`}</span>
-                  <span class="cw-name">默认外观</span>
-                </button>
-                ${cws.map((c) => `
-                  <button class="cw-chip ${activeCw?.id === c.id ? 'on' : ''}" data-colorway="${esc(c.id)}" type="button" aria-pressed="${activeCw?.id === c.id}" title="${esc(c.name)}">
-                    <span class="cw-thumb is-render"><img src="${esc(c.image)}" alt="${esc(c.name)}" draggable="false" loading="lazy"/></span>
-                    <span class="cw-name">${esc(c.name)}</span>
-                  </button>`).join('')}
               </div>
             </div>
           </section>
@@ -245,37 +241,6 @@ export const DashboardView = {
             <span class="stat-h">驱动据此自动适配灯效数据格式</span>
           </div>
         </div>
-
-        <div class="quick-grid">
-          <button class="quick" data-jump="lighting">
-            <span class="quick-ico">${ICONS.light}</span>
-            <span class="quick-t"><strong>灯效调节</strong><span>32 种灯效 · 亮度 / 速度 / 颜色</span></span>
-            ${ICONS.arrowRight}
-          </button>
-          <button class="quick" data-jump="keymap">
-            <span class="quick-ico">${ICONS.keyboard}</span>
-            <span class="quick-t"><strong>按键改键</strong><span>可视化布局 · 重映射后写入设备</span></span>
-            ${ICONS.arrowRight}
-          </button>
-          <button class="quick" data-jump="settings">
-            <span class="quick-ico">${ICONS.battery}</span>
-            <span class="quick-t"><strong>电量策略</strong><span>${settings.paused ? '轮询已暂停' : `每 ${fmtPollSec(settings.pollSec)}轮询`} · 低电量阈值 ${settings.lowThreshold}%</span></span>
-            ${ICONS.arrowRight}
-          </button>
-        </div>
-
-        <section class="panel strategy-panel">
-          <div class="panel-head">
-            <h3>电量是怎么读取的</h3>
-            <span class="muted">克制的轮询 · 不打扰设备</span>
-          </div>
-          <ol class="steps">
-            <li><span class="step-n">1</span><div><strong>连接即读</strong><span>连接时通过设备信息指令（0x10）读取一次电量与充电状态</span></div></li>
-            <li><span class="step-n">2</span><div><strong>通知优先</strong><span>键盘插拔电源、休眠唤醒时主动上报（0xFA / 0x02），即时刷新，不产生轮询</span></div></li>
-            <li><span class="step-n">3</span><div><strong>低频兜底</strong><span>${b.intervalSec > 0 ? `每 ${fmtPollSec(b.intervalSec)}才补读一次` : '仅连接时读取一次'}；窗口切到后台自动暂停，不可见时不发指令</span></div></li>
-            <li><span class="step-n">4</span><div><strong>失败退避</strong><span>设备忙或无响应时指数退避（最长 15 分钟一次），不会连续刷指令</span></div></li>
-          </ol>
-        </section>
       </div>`;
   },
 
@@ -294,11 +259,6 @@ export const DashboardView = {
       const tog = e.target.closest('[data-toggle="inputStatsEnabled"]');
       if (tog && root.contains(tog)) {
         return app.setInputStatsEnabled(!app.settings.inputStatsEnabled);
-      }
-      const cw = e.target.closest('[data-colorway]');
-      if (cw) {
-        const id = cw.dataset.colorway;
-        return app.setColorway(state.device?.profile?.model, id === 'default' ? '' : id);
       }
       if (e.target.closest('[data-open-style]')) return app.openColorwayModal?.(state.device?.profile);
       const jump = e.target.closest('[data-jump]')?.dataset.jump;

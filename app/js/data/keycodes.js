@@ -509,6 +509,11 @@ export const KEYCODES = {
    "page": "KEYBOARD"
   },
   {
+   "name": "~ `",
+   "value": 53,
+   "page": "KEYBOARD"
+  },
+  {
    "name": ",<",
    "value": 54,
    "page": "KEYBOARD"

@@ -463,9 +463,9 @@ function syncAutoStartOnBoot() {
     // 升级版本后可执行路径会变（如 app-1.3.8 -> app-1.3.9），自动刷新到当前 exe 路径
     const current = readAutoStartState();
     if (!current.enabled) {
-      // 仅当任务管理器未显式禁用（executableWillLaunchAtLogin !== false）时同步路径
+      // 仅当注册表项存在且被任务管理器显式禁用（openAtLogin=true 且 executableWillLaunchAtLogin=false）时尊重系统禁用
       const rawInfo = app.getLoginItemSettings({ path: process.execPath, args: getLoginArgs(desktopConfig.startMinimized) });
-      if (rawInfo?.executableWillLaunchAtLogin === false) {
+      if (rawInfo?.openAtLogin && rawInfo?.executableWillLaunchAtLogin === false) {
         desktopConfig.autoStart = false;
         saveDesktopConfig();
         return;

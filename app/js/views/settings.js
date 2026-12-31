@@ -44,13 +44,13 @@ export const SettingsView = {
         <section class="panel set-panel">
           <div class="panel-head">
             <h3>${ICONS.bolt}<span>系统与启动</span></h3>
-            <span class="muted">开机后台常驻 · 无管理员弹窗</span>
+            <span class="muted" data-live="autostart-mode">${autoStart.enabled && autoStart.mode === 'task' ? '计划任务 0 延迟秒启 · 无管理员弹窗' : '开机后台常驻 · 无管理员弹窗'}</span>
           </div>
 
           <div class="set-row">
             <div class="set-label">
               <strong>开机自动启动</strong>
-              <span>以标准普通用户权限写入 Windows 当前用户启动项（<code>HKCU\\...\\Run</code>），无 UAC 弹窗，也可在任务管理器「启动应用」中管理。</span>
+              <span>优先通过当前用户级 Windows 计划任务在登录时 0 延迟秒启（跳过系统 1 分钟启动节流，无 UAC 弹窗）；若不可用则自动回退注册表启动项。</span>
             </div>
             <button class="switch ${autoStart.enabled ? 'on' : ''}" data-toggle="autoStart" role="switch" aria-checked="${autoStart.enabled}" aria-label="开机自动启动"><i></i></button>
           </div>
@@ -251,7 +251,7 @@ export const SettingsView = {
         </section>
 
         <section class="panel set-panel about">
-          <div class="panel-head"><h3>${ICONS.info}<span>关于</span></h3><span class="muted">v1.3.13 · 本地运行</span></div>
+          <div class="panel-head"><h3>${ICONS.info}<span>关于</span></h3><span class="muted">v1.3.14 · 本地运行</span></div>
           <div class="about-grid">
             <div><span class="k">运行方式</span><span class="v">本地静态页面 + 本机 Node 静态服务，浏览器 WebHID 直接与键盘通信；桌面版托盘常驻，输入统计在本机监听键盘按键次数（不记录具体按键）</span></div>
             <div><span class="k">网络</span><span class="v">不发起任何外部请求；设备授权信息由浏览器保存在本地</span></div>
@@ -379,6 +379,12 @@ export const SettingsView = {
         btnMin.classList.toggle('on', state.startMinimized !== false);
         btnMin.setAttribute('aria-checked', String(state.startMinimized !== false));
         btnMin.closest('.set-row')?.classList.toggle('is-dim', !state.enabled);
+      }
+      const modeEl = root.querySelector('[data-live="autostart-mode"]');
+      if (modeEl) {
+        modeEl.textContent = state.enabled && state.mode === 'task'
+          ? '计划任务 0 延迟秒启 · 无管理员弹窗'
+          : '开机后台常驻 · 无管理员弹窗';
       }
     };
     app.refreshAutoStartState();

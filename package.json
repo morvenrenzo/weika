@@ -2,7 +2,7 @@
   "name": "weikav-local-driver",
   "productName": "WEIKAV Local Driver",
   "private": true,
-  "version": "1.3.13",
+  "version": "1.3.14",
   "author": "WEIKAV",
   "description": "WEIKAV 维咖键盘本地驱动（WebHID）：电量百分比、系统托盘电量、键盘配色、灯效（含关闭灯光）、改键、高级键、宏（快捷指令）、板载配置切换、设备设置、输入统计",
   "type": "module",

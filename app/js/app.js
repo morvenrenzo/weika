@@ -783,12 +783,13 @@ class App {
         supported: !!res?.supported,
         enabled: !!res?.enabled,
         startMinimized: res?.startMinimized !== false,
+        mode: res?.mode || 'registry',
         packaged: !!res?.packaged,
         loaded: true,
       };
       this.bus.emit('autostart', this.state.autoStart);
     } catch {
-      this.state.autoStart = { supported: false, enabled: false, startMinimized: true, loaded: true };
+      this.state.autoStart = { supported: false, enabled: false, startMinimized: true, mode: 'none', loaded: true };
     }
     return this.state.autoStart;
   }
@@ -803,6 +804,7 @@ class App {
         supported: !!res?.supported,
         enabled: !!res?.enabled,
         startMinimized: res?.startMinimized !== false,
+        mode: res?.mode || 'registry',
         packaged: !!res?.packaged,
         loaded: true,
       };

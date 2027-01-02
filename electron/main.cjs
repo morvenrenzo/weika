@@ -3,7 +3,13 @@ const { app, BrowserWindow, Tray, Menu, nativeImage, nativeTheme, session, ipcMa
 const fs = require('node:fs');
 const path = require('node:path');
 const { InputStatsStore } = require('./input-stats-store.cjs');
-const { queryWinStartupTask, registerWinStartupTask, removeWinStartupTask } = require('./windows-autostart.cjs');
+const {
+  isProcessElevated,
+  queryWinStartupTask,
+  registerWinStartupTask,
+  removeWinStartupTask,
+  launchElevatedExe,
+} = require('./windows-autostart.cjs');
 
 const APP_ORIGIN = 'app://weikav'; // 固定源：localStorage / IndexedDB 按 origin 隔离，origin 固定才能持久保存设置
 
@@ -22,7 +28,7 @@ const MINIMIZED_ARG = '--minimized';
 const DEBUG_DIR = process.env.WEIKAV_DEBUG_DIR || '';
 const CUSTOM_TITLEBAR = process.platform === 'win32';
 const TITLEBAR_HEIGHT = 40;
-const DEFAULT_TITLEBAR_THEME = { color: '#0b0e17', symbolColor: '#eceef6' };
+const DEFAULT_TITLEBAR_THEME = { color: '#080a10', symbolColor: '#e8ecf6' };
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -347,6 +353,7 @@ function applyTitlebarTheme(payload) {
 const DESKTOP_CONFIG_DEFAULTS = {
   autoStart: false,
   startMinimized: true,
+  autoStartElevated: false,
   inputStatsEnabled: true,
   ignoreKeyRepeat: true,
   legacyStatsMigrated: false,
@@ -366,6 +373,7 @@ function loadDesktopConfig() {
     return {
       autoStart: !!raw.autoStart,
       startMinimized: raw.startMinimized !== false,
+      autoStartElevated: !!raw.autoStartElevated,
       inputStatsEnabled: raw.inputStatsEnabled !== false,
       ignoreKeyRepeat: raw.ignoreKeyRepeat !== false,
       legacyStatsMigrated: !!raw.legacyStatsMigrated,
@@ -409,17 +417,31 @@ function clearRegistryLoginItem() {
 
 function readAutoStartState() {
   const supported = isAutoStartSupported();
+  const runningElevated = isProcessElevated();
   if (!supported) {
-    return { supported: false, enabled: false, startMinimized: desktopConfig.startMinimized, mode: 'none', packaged: app.isPackaged };
+    return {
+      supported: false,
+      enabled: false,
+      startMinimized: desktopConfig.startMinimized,
+      elevated: false,
+      runningElevated,
+      mode: 'none',
+      packaged: app.isPackaged,
+    };
   }
   let enabled = !!desktopConfig.autoStart;
+  let elevated = !!desktopConfig.autoStartElevated;
   let mode = 'registry';
+  let pathMatches = true;
   if (process.platform === 'win32') {
     const task = queryWinStartupTask();
     if (task && task.exists) {
       enabled = !!task.enabled;
+      elevated = !!task.elevated;
       mode = 'task';
+      pathMatches = task.path.toLowerCase() === process.execPath.toLowerCase();
     } else {
+      elevated = false;
       try {
         const args = getLoginArgs(desktopConfig.startMinimized);
         const info = app.getLoginItemSettings({ path: process.execPath, args });
@@ -429,6 +451,7 @@ function readAutoStartState() {
       } catch { /* ignore */ }
     }
   } else {
+    elevated = false;
     try {
       const args = getLoginArgs(desktopConfig.startMinimized);
       const info = app.getLoginItemSettings({ path: process.execPath, args });
@@ -441,6 +464,9 @@ function readAutoStartState() {
     supported: true,
     enabled,
     startMinimized: !!desktopConfig.startMinimized,
+    elevated,
+    runningElevated,
+    pathMatches,
     mode,
     packaged: app.isPackaged,
     execPath: process.execPath,
@@ -449,38 +475,67 @@ function readAutoStartState() {
 
 function applyAutoStart(payload = {}) {
   const supported = isAutoStartSupported();
+  const prevConfig = { ...desktopConfig };
   if (typeof payload.startMinimized === 'boolean') {
     desktopConfig.startMinimized = payload.startMinimized;
   }
+  if (typeof payload.elevated === 'boolean') {
+    desktopConfig.autoStartElevated = payload.elevated;
+    // 用户开启「管理员权限开机自启」时自动连带启用开机自启
+    if (payload.elevated && payload.enabled === undefined) {
+      desktopConfig.autoStart = true;
+    }
+  }
   if (typeof payload.enabled === 'boolean') {
     desktopConfig.autoStart = payload.enabled;
+    if (!payload.enabled) desktopConfig.autoStartElevated = false;
   }
-  saveDesktopConfig();
-  if (!supported) return readAutoStartState();
+  if (!supported) {
+    saveDesktopConfig();
+    return readAutoStartState();
+  }
+  let opResult = { ok: true };
   try {
     const args = getLoginArgs(desktopConfig.startMinimized);
     if (desktopConfig.autoStart) {
       if (process.platform === 'win32') {
-        // 优先使用当前用户级登录计划任务（0 延迟秒启，跳过 Windows HKCU\Run 1 分钟节流）
-        const ok = registerWinStartupTask({ exePath: process.execPath, args });
-        if (ok) {
-          // 清理旧的注册表项避免开机重复拉起
+        const res = registerWinStartupTask({
+          exePath: process.execPath,
+          args,
+          elevated: !!desktopConfig.autoStartElevated,
+          allowUac: true,
+        });
+        opResult = res;
+        if (res.ok) {
           clearRegistryLoginItem();
-        } else {
+        } else if (!desktopConfig.autoStartElevated) {
           app.setLoginItemSettings({ openAtLogin: true, path: process.execPath, args });
+          opResult = { ok: true };
+        } else {
+          // 管理员授权被取消或失败：回滚配置保持真实系统状态
+          desktopConfig = prevConfig;
         }
       } else {
         app.setLoginItemSettings({ openAtLogin: true, path: process.execPath, args });
       }
     } else {
-      if (process.platform === 'win32') removeWinStartupTask();
-      clearRegistryLoginItem();
+      if (process.platform === 'win32') {
+        const res = removeWinStartupTask({ allowUac: true });
+        opResult = res;
+        if (!res.ok) {
+          desktopConfig = prevConfig;
+        }
+      }
+      if (opResult.ok) clearRegistryLoginItem();
     }
   } catch (err) {
+    opResult = { ok: false, error: err?.message || String(err) };
+    desktopConfig = prevConfig;
     console.warn('[autostart] 设置开机自启失败：', err?.message || err);
   }
+  saveDesktopConfig();
   scheduleDebugDump();
-  return readAutoStartState();
+  return { ...readAutoStartState(), ok: opResult.ok !== false, cancelled: !!opResult.cancelled, error: opResult.error || '' };
 }
 
 function syncAutoStartOnBoot() {
@@ -491,32 +546,31 @@ function syncAutoStartOnBoot() {
       const wantArgs = getLoginArgs(desktopConfig.startMinimized);
       const wantArgStr = wantArgs.map((a) => (/\s/.test(String(a)) ? `"${String(a).replace(/"/g, '\\"')}"` : String(a))).join(' ');
       if (task && task.exists) {
-        // 用户在任务计划程序里手动禁用了该任务，则尊重禁用
         if (!task.enabled) {
           desktopConfig.autoStart = false;
+          desktopConfig.autoStartElevated = false;
           saveDesktopConfig();
           return;
         }
-        // 版本升级后路径变化（如 app-1.3.13 -> app-1.3.14），自动更新任务路径
-        if (task.path.toLowerCase() !== process.execPath.toLowerCase() || task.args !== wantArgStr) {
-          if (registerWinStartupTask({ exePath: process.execPath, args: wantArgs })) {
-            clearRegistryLoginItem();
-          }
+        desktopConfig.autoStartElevated = !!task.elevated;
+        saveDesktopConfig();
+        // 仅在不需要弹出意外 UAC（普通任务，或当前已是管理员进程）时自动刷新版本路径
+        const canSilentlyUpdate = !task.elevated || isProcessElevated();
+        if (canSilentlyUpdate && (task.path.toLowerCase() !== process.execPath.toLowerCase() || task.args !== wantArgStr)) {
+          const res = registerWinStartupTask({ exePath: process.execPath, args: wantArgs, elevated: !!task.elevated, allowUac: false });
+          if (res.ok) clearRegistryLoginItem();
         }
         return;
       }
-      // 尚未建立计划任务（例如从旧版 HKCU\Run 升级而来）：检查是否被任务管理器显式禁用
       const rawInfo = app.getLoginItemSettings({ path: process.execPath, args: wantArgs });
       if (rawInfo?.openAtLogin && rawInfo?.executableWillLaunchAtLogin === false) {
         desktopConfig.autoStart = false;
         saveDesktopConfig();
         return;
       }
-      if (registerWinStartupTask({ exePath: process.execPath, args: wantArgs })) {
-        clearRegistryLoginItem();
-      } else {
-        app.setLoginItemSettings({ openAtLogin: true, path: process.execPath, args: wantArgs });
-      }
+      const res = registerWinStartupTask({ exePath: process.execPath, args: wantArgs, elevated: false, allowUac: false });
+      if (res.ok) clearRegistryLoginItem();
+      else app.setLoginItemSettings({ openAtLogin: true, path: process.execPath, args: wantArgs });
       return;
     }
     const current = readAutoStartState();
@@ -528,6 +582,27 @@ function syncAutoStartOnBoot() {
       });
     }
   } catch { /* ignore */ }
+}
+
+function relaunchAsAdmin() {
+  if (process.platform !== 'win32') return { ok: false, error: '仅 Windows 支持管理员权限重启' };
+  if (isProcessElevated()) return { ok: true, alreadyElevated: true };
+  // 先同步落盘所有输入统计，确保零丢失
+  inputStatsStore?.flushSync();
+  stopInputHook();
+  app.releaseSingleInstanceLock();
+  const args = app.isPackaged ? [] : [APP_ROOT];
+  if (DEMO) args.push('--demo');
+  const res = launchElevatedExe(process.execPath, args);
+  if (res.ok) {
+    quitting = true;
+    setTimeout(() => app.quit(), 120);
+    return { ok: true };
+  }
+  // 用户取消 UAC：恢复单实例锁与键盘统计钩子
+  app.requestSingleInstanceLock();
+  if (desktopConfig.inputStatsEnabled) setInputStatsEnabled(true);
+  return res;
 }
 
 /* ---------- 输入统计（主进程权威引擎：只计数不记录按键，长按连发去重 + 原子落盘 + 休眠自恢复） ---------- */
@@ -550,6 +625,7 @@ function getInputPayload() {
     ignoreKeyRepeat: !!desktopConfig.ignoreKeyRepeat,
     available: inputHookLoaded ? !inputHookUnavailable : null,
     running: inputHookRunning,
+    elevated: isProcessElevated(),
     error: inputHookError,
   };
 }
@@ -878,6 +954,7 @@ function setupIpc() {
 
   ipcMain.handle('native:autostart-get', () => readAutoStartState());
   ipcMain.handle('native:autostart-set', (_e, payload) => applyAutoStart(payload));
+  ipcMain.handle('native:relaunch-admin', () => relaunchAsAdmin());
 
   // 渲染层首次读取设置时同步取走旧 origin 残留的设置与输入统计（一次性迁移）
   ipcMain.on('native:legacy-storage', (e) => {

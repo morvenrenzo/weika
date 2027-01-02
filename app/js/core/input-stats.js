@@ -100,6 +100,7 @@ export class InputStatsManager {
     this.data = this._load();
     this.enabled = false;
     this.ignoreKeyRepeat = true;
+    this.elevated = false;
     this.source = this.native ? 'global' : 'page';
     // 桌面端等待主进程回执（null）；浏览器版没有系统级钩子（false）
     this.hookAvailable = this.native ? null : false;
@@ -249,6 +250,7 @@ export class InputStatsManager {
     return {
       enabled: this.enabled,
       ignoreKeyRepeat: this.ignoreKeyRepeat,
+      elevated: this.elevated,
       source,
       desktop: this.isDesktop,
       hookAvailable: this.hookAvailable,
@@ -335,6 +337,9 @@ export class InputStatsManager {
     }
     if (typeof payload.ignoreKeyRepeat === 'boolean') {
       this.ignoreKeyRepeat = payload.ignoreKeyRepeat;
+    }
+    if (typeof payload.elevated === 'boolean') {
+      this.elevated = payload.elevated;
     }
     if (payload.available !== null && payload.available !== undefined) {
       this.hookAvailable = !!payload.available;

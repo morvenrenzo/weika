@@ -83,8 +83,12 @@ contextBridge.exposeInMainWorld('weikavNative', {
   getAutoStart() {
     return ipcRenderer.invoke('native:autostart-get');
   },
-  /** 开机自启：写入设置（普通用户权限 HKCU\...\Run） */
+  /** 开机自启：写入设置（支持计划任务 0 延迟秒启与管理员最高权限模式） */
   setAutoStart(payload) {
     return ipcRenderer.invoke('native:autostart-set', payload && typeof payload === 'object' ? payload : {});
+  },
+  /** 以管理员权限重新启动当前应用（触发一次官方 Windows UAC 弹窗） */
+  relaunchAsAdmin() {
+    return ipcRenderer.invoke('native:relaunch-admin');
   },
 });

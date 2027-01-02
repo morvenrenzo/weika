@@ -44,16 +44,36 @@ export const SettingsView = {
         <section class="panel set-panel">
           <div class="panel-head">
             <h3>${ICONS.bolt}<span>系统与启动</span></h3>
-            <span class="muted" data-live="autostart-mode">${autoStart.enabled && autoStart.mode === 'task' ? '计划任务 0 延迟秒启 · 无管理员弹窗' : '开机后台常驻 · 无管理员弹窗'}</span>
+            <div class="head-actions">
+              <span class="priv-pill ${autoStart.runningElevated ? 'is-admin' : ''}" data-live="priv-pill">${autoStart.runningElevated ? '当前：管理员权限（已突破 UIPI）' : '当前：普通用户权限'}</span>
+              ${!autoStart.runningElevated ? `<button class="btn ghost xs" data-action="relaunch-admin" type="button" title="以管理员权限重新启动当前驱动，立即支持提权窗口按键统计"><span>以管理员重启</span></button>` : ''}
+            </div>
           </div>
 
           <div class="set-row">
             <div class="set-label">
               <strong>开机自动启动</strong>
-              <span>优先通过当前用户级 Windows 计划任务在登录时 0 延迟秒启（跳过系统 1 分钟启动节流，无 UAC 弹窗）；若不可用则自动回退注册表启动项。</span>
+              <span data-live="autostart-desc">${autoStart.enabled && autoStart.elevated ? '已通过 Windows 计划任务以管理员最高权限 0 延迟秒启（开机无 UAC 弹窗）。' : '优先通过当前用户级 Windows 计划任务在登录时 0 延迟秒启（跳过系统 1 分钟启动节流，无 UAC 弹窗）。'}</span>
             </div>
             <button class="switch ${autoStart.enabled ? 'on' : ''}" data-toggle="autoStart" role="switch" aria-checked="${autoStart.enabled}" aria-label="开机自动启动"><i></i></button>
           </div>
+
+          <div class="set-row">
+            <div class="set-label">
+              <strong>以管理员权限开机自启（突破 UIPI）</strong>
+              <span>首次开启时会弹出一次官方 Windows UAC 授权写入最高权限计划任务，之后每次开机 <strong>0 延迟、无弹窗</strong> 以管理员运行，可统计 WeGame、管理员终端等提权窗口内的按键（若游戏反作弊驱动主动屏蔽用户态钩子则以反作弊策略为准）。</span>
+            </div>
+            <button class="switch ${autoStart.enabled && autoStart.elevated ? 'on' : ''}" data-toggle="autoStartElevated" role="switch" aria-checked="${!!(autoStart.enabled && autoStart.elevated)}" aria-label="以管理员权限开机自启"><i></i></button>
+          </div>
+
+          ${autoStart.enabled && autoStart.elevated && autoStart.pathMatches === false ? `
+          <div class="set-row set-row-warn">
+            <div class="set-label">
+              <strong>更新开机自启程序路径</strong>
+              <span>检测到你已升级到新版本，点击右侧按钮授权一次 UAC 即可把最高权限自启任务同步到当前版本。</span>
+            </div>
+            <button class="btn primary xs" data-action="sync-autostart-path" type="button"><span>同步到当前版本</span></button>
+          </div>` : ''}
 
           <div class="set-row ${autoStart.enabled ? '' : 'is-dim'}">
             <div class="set-label">
@@ -251,7 +271,7 @@ export const SettingsView = {
         </section>
 
         <section class="panel set-panel about">
-          <div class="panel-head"><h3>${ICONS.info}<span>关于</span></h3><span class="muted">v1.3.14 · 本地运行</span></div>
+          <div class="panel-head"><h3>${ICONS.info}<span>关于</span></h3><span class="muted">v1.3.15 · 本地运行</span></div>
           <div class="about-grid">
             <div><span class="k">运行方式</span><span class="v">本地静态页面 + 本机 Node 静态服务，浏览器 WebHID 直接与键盘通信；桌面版托盘常驻，输入统计在本机监听键盘按键次数（不记录具体按键）</span></div>
             <div><span class="k">网络</span><span class="v">不发起任何外部请求；设备授权信息由浏览器保存在本地</span></div>
@@ -340,6 +360,11 @@ export const SettingsView = {
           app.setAutoStartOption({ enabled: !app.state.autoStart?.enabled });
           return;
         }
+        if (key === 'autoStartElevated') {
+          const next = !(app.state.autoStart?.enabled && app.state.autoStart?.elevated);
+          app.setAutoStartOption({ enabled: true, elevated: next });
+          return;
+        }
         if (key === 'startMinimized') {
           app.setAutoStartOption({ startMinimized: !(app.state.autoStart?.startMinimized !== false) });
           return;
@@ -358,6 +383,8 @@ export const SettingsView = {
       if (act === 'demo') app.startDemo();
       if (act === 'disconnect') app.disconnect();
       if (act === 'open-style') app.openColorwayModal?.(actEl.dataset.model || ctx.state.device?.profile);
+      if (act === 'relaunch-admin') app.relaunchAsAdmin?.();
+      if (act === 'sync-autostart-path') app.setAutoStartOption?.({ enabled: true, elevated: true });
     };
     root.addEventListener('click', onClick);
     ctx.onDispose(() => root.removeEventListener('click', onClick));
@@ -367,24 +394,35 @@ export const SettingsView = {
 
     // 开机自启开关状态实时同步（并在打开设置页时重读一次系统登录项状态）
     const paintAutoStart = (as) => {
-      const state = as || app.state.autoStart;
-      if (!state) return;
+      const st = as || app.state.autoStart;
+      if (!st) return;
       const btnOn = root.querySelector('[data-toggle="autoStart"]');
       if (btnOn) {
-        btnOn.classList.toggle('on', !!state.enabled);
-        btnOn.setAttribute('aria-checked', String(!!state.enabled));
+        btnOn.classList.toggle('on', !!st.enabled);
+        btnOn.setAttribute('aria-checked', String(!!st.enabled));
+      }
+      const btnElev = root.querySelector('[data-toggle="autoStartElevated"]');
+      if (btnElev) {
+        const elevOn = !!(st.enabled && st.elevated);
+        btnElev.classList.toggle('on', elevOn);
+        btnElev.setAttribute('aria-checked', String(elevOn));
       }
       const btnMin = root.querySelector('[data-toggle="startMinimized"]');
       if (btnMin) {
-        btnMin.classList.toggle('on', state.startMinimized !== false);
-        btnMin.setAttribute('aria-checked', String(state.startMinimized !== false));
-        btnMin.closest('.set-row')?.classList.toggle('is-dim', !state.enabled);
+        btnMin.classList.toggle('on', st.startMinimized !== false);
+        btnMin.setAttribute('aria-checked', String(st.startMinimized !== false));
+        btnMin.closest('.set-row')?.classList.toggle('is-dim', !st.enabled);
       }
-      const modeEl = root.querySelector('[data-live="autostart-mode"]');
-      if (modeEl) {
-        modeEl.textContent = state.enabled && state.mode === 'task'
-          ? '计划任务 0 延迟秒启 · 无管理员弹窗'
-          : '开机后台常驻 · 无管理员弹窗';
+      const priv = root.querySelector('[data-live="priv-pill"]');
+      if (priv) {
+        priv.classList.toggle('is-admin', !!st.runningElevated);
+        priv.textContent = st.runningElevated ? '当前：管理员权限（已突破 UIPI）' : '当前：普通用户权限';
+      }
+      const desc = root.querySelector('[data-live="autostart-desc"]');
+      if (desc) {
+        desc.textContent = st.enabled && st.elevated
+          ? '已通过 Windows 计划任务以管理员最高权限 0 延迟秒启（开机无 UAC 弹窗）。'
+          : '优先通过当前用户级 Windows 计划任务在登录时 0 延迟秒启（跳过系统 1 分钟启动节流，无 UAC 弹窗）。';
       }
     };
     app.refreshAutoStartState();

@@ -30,11 +30,15 @@ function inputStatusInfo(app) {
   const source = desktop && mgr?.source !== 'page' ? 'global' : 'page';
   if (source === 'global') {
     const repeatTip = app.settings.inputIgnoreKeyRepeat !== false ? '已过滤长按连发，' : '';
+    const elevated = !!(mgr?.elevated || app.state.autoStart?.runningElevated);
     return {
       on: true,
+      elevated,
       cls: 'is-live',
-      label: '系统级监听中',
-      foot: `只统计本机键盘按键次数（${repeatTip}休眠唤醒自动恢复），不记录具体按键、不联网上传；管理员权限窗口受 Windows 安全隔离限制不计数。`,
+      label: elevated ? '系统级监听 · 管理员' : '系统级监听中',
+      foot: elevated
+        ? `已以管理员权限运行（${repeatTip}已突破 Windows UIPI 隔离，支持提权窗口计数；若游戏反作弊主动屏蔽用户态钩子则以反作弊策略为准）。不记录具体按键、不联网上传。`
+        : `只统计本机键盘按键次数（${repeatTip}休眠唤醒自动恢复），不记录具体按键、不联网上传；管理员权限窗口受 Windows 安全隔离限制，可在「设置」开启管理员权限自启。`,
     };
   }
   if (desktop) {
@@ -364,6 +368,7 @@ export const DashboardView = {
     };
     ctx.onDispose(bus.on('inputstats', paintStats));
     ctx.onDispose(bus.on('settings', paintStats));
+    ctx.onDispose(bus.on('autostart', paintStats));
 
     ctx.onDispose(bus.on('battery', paint));
     const tick = setInterval(paintNext, 1000);

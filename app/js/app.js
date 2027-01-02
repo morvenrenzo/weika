@@ -177,7 +177,7 @@ class App {
       connecting: false,
       profileSwitching: false,
       ambiguous: [],
-      autoStart: { supported: false, enabled: false, startMinimized: true, loaded: false },
+      autoStart: { supported: false, enabled: false, startMinimized: true, elevated: false, runningElevated: false, pathMatches: true, mode: 'none', loaded: false },
     };
     // 桌面端窗体外壳标记：Windows 使用自绘标题栏区域（顶栏可拖拽，右上角为原生窗口控件叠加层）
     if (typeof window !== 'undefined' && window.weikavNative?.platform === 'win32') {
@@ -774,7 +774,7 @@ class App {
   async refreshAutoStartState() {
     const native = typeof window !== 'undefined' ? window.weikavNative : null;
     if (!native || typeof native.getAutoStart !== 'function') {
-      this.state.autoStart = { supported: false, enabled: false, startMinimized: true, loaded: true };
+      this.state.autoStart = { supported: false, enabled: false, startMinimized: true, elevated: false, runningElevated: false, pathMatches: true, mode: 'none', loaded: true };
       return this.state.autoStart;
     }
     try {
@@ -783,18 +783,21 @@ class App {
         supported: !!res?.supported,
         enabled: !!res?.enabled,
         startMinimized: res?.startMinimized !== false,
+        elevated: !!res?.elevated,
+        runningElevated: !!res?.runningElevated,
+        pathMatches: res?.pathMatches !== false,
         mode: res?.mode || 'registry',
         packaged: !!res?.packaged,
         loaded: true,
       };
       this.bus.emit('autostart', this.state.autoStart);
     } catch {
-      this.state.autoStart = { supported: false, enabled: false, startMinimized: true, mode: 'none', loaded: true };
+      this.state.autoStart = { supported: false, enabled: false, startMinimized: true, elevated: false, runningElevated: false, pathMatches: true, mode: 'none', loaded: true };
     }
     return this.state.autoStart;
   }
 
-  /** 更新开机自启 / 静默启动到托盘设置 */
+  /** 更新开机自启 / 管理员最高权限自启 / 静默启动到托盘设置 */
   async setAutoStartOption(patch = {}) {
     const native = typeof window !== 'undefined' ? window.weikavNative : null;
     if (!native || typeof native.setAutoStart !== 'function') return this.state.autoStart;
@@ -804,12 +807,23 @@ class App {
         supported: !!res?.supported,
         enabled: !!res?.enabled,
         startMinimized: res?.startMinimized !== false,
+        elevated: !!res?.elevated,
+        runningElevated: !!res?.runningElevated,
+        pathMatches: res?.pathMatches !== false,
         mode: res?.mode || 'registry',
         packaged: !!res?.packaged,
         loaded: true,
       };
       this.bus.emit('autostart', this.state.autoStart);
-      if (typeof patch.enabled === 'boolean') {
+      if (res?.cancelled) {
+        toast('info', '已取消管理员授权，保持原有设置');
+      } else if (res?.ok === false) {
+        toast('warn', `设置失败：${res.error || '请稍后重试'}`);
+      } else if (typeof patch.elevated === 'boolean') {
+        toast('ok', this.state.autoStart.elevated
+          ? '已开启管理员权限 0 延迟开机自启（下次开机无弹窗）'
+          : '已切换为普通用户权限 0 延迟开机自启');
+      } else if (typeof patch.enabled === 'boolean') {
         toast('ok', this.state.autoStart.enabled ? '已开启开机自动启动' : '已关闭开机自动启动');
       } else if (typeof patch.startMinimized === 'boolean') {
         toast('info', this.state.autoStart.startMinimized ? '开机自启时将隐藏到系统托盘' : '开机自启时将显示主窗口');
@@ -818,6 +832,31 @@ class App {
       toast('warn', `设置开机自启失败：${err?.message || err}`);
     }
     return this.state.autoStart;
+  }
+
+  /** 以管理员权限重启当前程序（弹一次官方 UAC 窗口，零丢统计） */
+  async relaunchAsAdmin() {
+    const native = typeof window !== 'undefined' ? window.weikavNative : null;
+    if (!native || typeof native.relaunchAsAdmin !== 'function') return false;
+    try {
+      const res = await native.relaunchAsAdmin();
+      if (res?.alreadyElevated) {
+        toast('info', '当前已处于管理员权限模式');
+        return true;
+      }
+      if (res?.cancelled) {
+        toast('info', '已取消管理员权限重启');
+        return false;
+      }
+      if (!res?.ok) {
+        toast('warn', `提权重启失败：${res?.error || '未知错误'}`);
+        return false;
+      }
+      return true;
+    } catch (err) {
+      toast('warn', `提权重启失败：${err?.message || err}`);
+      return false;
+    }
   }
 
   /* ---------- 灯效收藏 ---------- */
